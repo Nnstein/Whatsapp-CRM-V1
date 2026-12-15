@@ -3,10 +3,8 @@ import type { ComponentType } from 'react'
 import { cn } from '@/lib/utils'
 
 /**
- * Shared empty-state panel for charts that can't render meaningfully
- * without a minimum amount of data. Kept minimal and uniform so the
- * three empty states on the dashboard don't each feel like a
- * different widget.
+ * Shared empty-state panel for charts and sections that can't render meaningfully
+ * without a minimum amount of data. Uses the consistent primary-soft icon-tile idiom.
  */
 export function EmptyState({
   title = 'Not enough data yet',
@@ -22,14 +20,14 @@ export function EmptyState({
   return (
     <div
       className={cn(
-        'flex h-full min-h-40 flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-card/40 px-4 py-6 text-center',
+        'flex h-full min-h-40 flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-border bg-card/40 px-4 py-8 text-center',
         className,
       )}
     >
-      <div className="flex h-10 w-10 items-center justify-center rounded-full bg-muted text-muted-foreground">
+      <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary-soft text-primary shadow-xs">
         <Icon className="h-5 w-5" />
       </div>
-      <p className="text-sm font-medium text-muted-foreground">{title}</p>
+      <p className="font-heading text-sm font-semibold text-foreground">{title}</p>
       {hint && <p className="max-w-xs text-xs text-muted-foreground">{hint}</p>}
     </div>
   )

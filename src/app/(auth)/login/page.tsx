@@ -8,14 +8,8 @@ import { createClient } from "@/lib/supabase/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import { MessageSquare, UsersRound } from "lucide-react";
+import { BrandMark } from "@/components/brand/brand-mark";
+import { BRAND } from "@/lib/brand";
 
 // `useSearchParams` opts the component out of static prerendering
 // unless it sits under a Suspense boundary. We split the form into
@@ -50,54 +44,89 @@ function LoginPageInner() {
     setError(null);
     setLoading(true);
 
-    const { error } = await supabase.auth.signInWithPassword({
-      email,
-      password,
-    });
+    try {
+      const { error: signInError } = await supabase.auth.signInWithPassword({
+        email,
+        password,
+      });
 
-    if (error) {
-      setError(error.message);
+      if (signInError) {
+        setError(signInError.message);
+        return;
+      }
+
+      router.refresh();
+      if (inviteToken) {
+        router.push(`/join/${encodeURIComponent(inviteToken)}`);
+      } else {
+        router.push("/dashboard");
+      }
+    } catch {
+      setError(t('errorUnexpected'));
+    } finally {
       setLoading(false);
-      return;
-    }
-
-    if (inviteToken) {
-      router.push(`/join/${encodeURIComponent(inviteToken)}`);
-    } else {
-      router.push("/dashboard");
     }
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background px-4">
-      <Card className="w-full max-w-md border-border bg-card">
-        <CardHeader className="items-center text-center">
-          <div className="mb-2 flex h-12 w-12 items-center justify-center rounded-xl bg-primary/10">
-            {inviteToken ? (
-              <UsersRound className="h-6 w-6 text-primary" />
-            ) : (
-              <MessageSquare className="h-6 w-6 text-primary" />
-            )}
+    <div className="flex min-h-screen bg-background">
+      {/* Left brand panel — hidden on mobile */}
+      <div className="hidden lg:flex lg:w-[44%] lg:flex-col lg:justify-between bg-primary px-10 py-12">
+        <div>
+          <div className="flex items-center gap-2.5">
+            <BrandMark size="md" className="bg-white/20 text-white border border-white/20 shadow-none" />
+            <span className="font-heading text-lg font-bold tracking-tight text-white">{BRAND.name}</span>
           </div>
-          <CardTitle className="text-xl text-foreground">
-            {inviteToken ? t('titleAccept') : t('titleWelcome')}
-          </CardTitle>
-          <CardDescription className="text-muted-foreground">
-            {inviteToken
-              ? t('descAccept')
-              : t('descWelcome')}
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
+        </div>
+        <div>
+          <blockquote className="space-y-3">
+            <p className="font-heading text-2xl font-bold leading-snug text-white">
+              &ldquo;Every conversation is a relationship waiting to happen.&rdquo;
+            </p>
+            <footer className="text-sm text-white/80">{BRAND.tagline}</footer>
+          </blockquote>
+        </div>
+        <ul className="space-y-3">
+          {[
+            "AI-powered auto-reply & intent routing",
+            "Broadcast to thousands instantly",
+            "Visual pipeline & deal tracking",
+          ].map((feat) => (
+            <li key={feat} className="flex items-center gap-2.5 text-sm text-white/90">
+              <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-white/20 text-[10px] font-bold text-white">✓</span>
+              <span>{feat}</span>
+            </li>
+          ))}
+        </ul>
+      </div>
+
+      {/* Right form panel */}
+      <div className="flex flex-1 items-center justify-center px-6 py-12">
+        <div className="w-full max-w-sm">
+          {/* Mobile-only logo */}
+          <div className="mb-8 flex items-center gap-2.5 lg:hidden">
+            <BrandMark size="sm" />
+            <span className="font-heading text-base font-bold tracking-tight text-foreground">{BRAND.name}</span>
+          </div>
+
+          <div className="mb-8">
+            <h1 className="font-heading text-2xl font-bold tracking-tight text-foreground">
+              {inviteToken ? t('titleAccept') : t('titleWelcome')}
+            </h1>
+            <p className="mt-1.5 text-sm text-muted-foreground">
+              {inviteToken ? t('descAccept') : t('descWelcome')}
+            </p>
+          </div>
+
           <form onSubmit={handleLogin} className="flex flex-col gap-4">
             {error && (
-              <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-400">
+              <div className="rounded-md border border-red-500/20 bg-red-500/10 px-4 py-3 text-sm text-red-600 dark:text-red-400">
                 {error}
               </div>
             )}
 
-            <div className="flex flex-col gap-2">
-              <Label htmlFor="email" className="text-muted-foreground">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="email" className="text-sm font-medium text-foreground">
                 {t('emailLabel')}
               </Label>
               <Input
@@ -107,18 +136,18 @@ function LoginPageInner() {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 required
-                className="border-border bg-muted text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:ring-primary/20"
+                className="h-10 border-border bg-background text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:ring-primary/20"
               />
             </div>
 
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-1.5">
               <div className="flex items-center justify-between">
-                <Label htmlFor="password" className="text-muted-foreground">
+                <Label htmlFor="password" className="text-sm font-medium text-foreground">
                   {t('passwordLabel')}
                 </Label>
                 <Link
                   href="/forgot-password"
-                  className="text-sm text-primary hover:text-primary/80"
+                  className="text-xs text-primary hover:text-primary/80"
                 >
                   {t('forgotPassword')}
                 </Link>
@@ -130,14 +159,14 @@ function LoginPageInner() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 required
-                className="border-border bg-muted text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:ring-primary/20"
+                className="h-10 border-border bg-background text-foreground placeholder:text-muted-foreground focus-visible:border-primary focus-visible:ring-primary/20"
               />
             </div>
 
             <Button
               type="submit"
               disabled={loading}
-              className="mt-2 h-10 w-full bg-primary text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+              className="mt-2 h-10 w-full bg-primary font-semibold text-primary-foreground hover:bg-primary-hover disabled:opacity-50"
             >
               {loading ? t('signingIn') : t('signIn')}
             </Button>
@@ -151,13 +180,13 @@ function LoginPageInner() {
                   ? `/signup?invite=${encodeURIComponent(inviteToken)}`
                   : "/signup"
               }
-              className="text-primary hover:text-primary/80"
+              className="font-medium text-primary hover:text-primary/80"
             >
               {t('createAccount')}
             </Link>
           </p>
-        </CardContent>
-      </Card>
+        </div>
+      </div>
     </div>
   );
 }

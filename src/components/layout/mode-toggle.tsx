@@ -6,12 +6,12 @@ import { useTheme } from "@/hooks/use-theme";
 import { cn } from "@/lib/utils";
 
 /**
- * Light/dark mode toggle — a single icon button that flips the app
+ * Light/dark mode toggle — a pill-style icon button that flips the app
  * between the two modes. Sun shows in light mode (click → go dark),
  * moon shows in dark mode (click → go light); the label always names
  * the destination so screen-reader users hear what the click does.
  *
- * 40×40 hit target to match the header's other touch controls.
+ * 36×36 hit target, with a tinted pill background for visual prominence.
  */
 export function ModeToggle({ className }: { className?: string }) {
   const { mode, toggleMode } = useTheme();
@@ -23,14 +23,14 @@ export function ModeToggle({ className }: { className?: string }) {
       aria-label={`Switch to ${goingTo} mode`}
       title={`Switch to ${goingTo} mode`}
       className={cn(
-        "flex h-10 w-10 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground",
+        "flex h-9 w-9 items-center justify-center rounded-md bg-muted/60 text-muted-foreground transition-all hover:bg-muted hover:text-foreground",
         className,
       )}
     >
       {mode === "dark" ? (
-        <Moon className="h-5 w-5" />
+        <Moon className="h-4 w-4" />
       ) : (
-        <Sun className="h-5 w-5" />
+        <Sun className="h-4 w-4" />
       )}
     </button>
   );

@@ -60,6 +60,10 @@ export interface TestConnectionResult {
   ok: boolean;
   /** Store name / display label on success. */
   storeName?: string;
+  /** Verified store identifier returned by the provider. */
+  storeId?: string;
+  /** Verified public storefront URL returned by the provider. */
+  storeUrl?: string;
   /** Human-readable error message on failure. */
   error?: string;
 }

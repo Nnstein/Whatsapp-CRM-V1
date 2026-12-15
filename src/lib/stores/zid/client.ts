@@ -37,6 +37,12 @@ export interface ZidCredentials {
   authorization_token?: string;
   /** Per-store Manager Token → X-Manager-Token header. */
   access_token?: string;
+  /** Public storefront URL returned by Zid after OAuth verification. */
+  store_url?: string;
+  /** Refresh token used to rotate the complete token set before expiry. */
+  refresh_token?: string;
+  /** ISO timestamp calculated from the OAuth response's expires_in seconds. */
+  expires_at?: string;
   /** Legacy alias of authorization_token. */
   auth_token?: string;
   /** Legacy alias of access_token. */
@@ -44,11 +50,11 @@ export interface ZidCredentials {
 }
 
 /**
- * Tests a Zid connection by fetching one order from the store.
+ * Tests a Zid connection by resolving the authorized store identity.
  *
- * A 200 response (even an empty orders list) means the credentials
- * are valid and the store is reachable. Any non-2xx, network error,
- * or malformed response is treated as failure.
+ * A 200 response means both credentials are valid and the store is reachable.
+ * The response also supplies the canonical store ID, display name, and URL,
+ * so OAuth never needs to ask the merchant to copy those values manually.
  */
 export async function testZidConnection(
   credentials: ZidCredentials,
@@ -80,6 +86,7 @@ export async function testZidConnection(
     Role: 'Manager',
     'Content-Type': 'application/json',
     Accept: 'application/json',
+    'Accept-Language': 'en',
   };
   if (storeId) {
     headers['Store-Id'] = storeId;
@@ -87,7 +94,7 @@ export async function testZidConnection(
 
   let response: Response;
   try {
-    response = await fetch(`${ZID_API_BASE}/managers/store/orders?page=1&per_page=1`, {
+    response = await fetch(`${ZID_API_BASE}/managers/account/store`, {
       method: 'GET',
       headers,
       // Fail fast — the UI awaits this on every button click.
@@ -102,19 +109,18 @@ export async function testZidConnection(
   }
 
   if (response.ok) {
-    // Try to extract the store name from the response payload.
-    // The Zid orders response wraps data in `{ store: { name }, orders: [] }`.
-    let storeName: string | undefined;
     try {
       const body = await response.json();
-      storeName =
-        body?.store?.name ??
-        body?.data?.store?.name ??
-        undefined;
+      const store = body?.store ?? body?.data?.store;
+      return {
+        ok: true,
+        storeName: store?.title ?? store?.name ?? undefined,
+        storeId: store?.id === undefined || store?.id === null ? undefined : String(store.id),
+        storeUrl: typeof store?.url === 'string' ? store.url : undefined,
+      };
     } catch {
-      // JSON parse failure is non-fatal for the connection test.
+      return { ok: false, error: 'Zid returned an invalid store profile response.' };
     }
-    return { ok: true, storeName };
   }
 
   // Non-2xx — map common status codes to helpful messages.
@@ -159,6 +165,9 @@ export function parseZidCredentials(decrypted: string): ZidCredentials {
     parsed.authorization_token || parsed.authorizationToken || parsed.auth_token || ''
   ).trim();
   const storeId = String(parsed.store_id || parsed.storeId || '').trim();
+  const storeUrl = String(parsed.store_url || parsed.storeUrl || '').trim();
+  const refreshToken = String(parsed.refresh_token || parsed.refreshToken || '').trim();
+  const expiresAt = String(parsed.expires_at || parsed.expiresAt || '').trim();
 
   if (!managerToken) {
     throw new Error('Invalid Zid credentials payload — missing access_token (Manager Token).');
@@ -166,6 +175,9 @@ export function parseZidCredentials(decrypted: string): ZidCredentials {
 
   return {
     store_id: storeId || undefined,
+    store_url: storeUrl || undefined,
+    refresh_token: refreshToken || undefined,
+    expires_at: expiresAt || undefined,
     authorization_token: authToken || undefined,
     access_token: managerToken,
     auth_token: authToken || undefined,

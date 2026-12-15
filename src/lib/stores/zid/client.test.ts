@@ -21,17 +21,28 @@ describe('testZidConnection', () => {
     vi.restoreAllMocks();
   });
 
-  it('returns ok:true with storeName on a 200 response', async () => {
+  it('returns the verified store identity on a 200 response', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue({
         ok: true,
-        json: async () => ({ store: { name: 'My Shop' }, orders: [] }),
+        json: async () => ({
+          store: {
+            id: 10042,
+            title: 'My Shop',
+            url: 'https://shop.zid.store/',
+          },
+        }),
       }),
     );
 
     const result = await testZidConnection(VALID_CREDS);
-    expect(result).toEqual({ ok: true, storeName: 'My Shop' });
+    expect(result).toEqual({
+      ok: true,
+      storeName: 'My Shop',
+      storeId: '10042',
+      storeUrl: 'https://shop.zid.store/',
+    });
   });
 
   it('sends the two tokens as DISTINCT headers', async () => {
@@ -43,10 +54,12 @@ describe('testZidConnection', () => {
 
     await testZidConnection(VALID_CREDS);
 
-    const [, init] = fetchMock.mock.calls[0] as [string, { headers: Record<string, string> }];
+    const [url, init] = fetchMock.mock.calls[0] as [string, { headers: Record<string, string> }];
+    expect(url).toBe('https://api.zid.sa/v1/managers/account/store');
     expect(init.headers.Authorization).toBe('Bearer tok_jwt');
     expect(init.headers['X-Manager-Token']).toBe('tok_manager');
     expect(init.headers['Store-Id']).toBe('10042');
+    expect(init.headers['Accept-Language']).toBe('en');
   });
 
   it('strips a user-pasted "Bearer " prefix from the authorization token', async () => {
@@ -138,7 +151,23 @@ describe('testZidConnection', () => {
 // ── serializeZidCredentials / parseZidCredentials ────────────────
 
 describe('serializeZidCredentials', () => {
-  it('round-trips through parse', () => {
+  it('round-trips the complete OAuth token set through parse', () => {
+    const serialized = serializeZidCredentials({
+      ...VALID_CREDS,
+      store_url: 'https://shop.zid.store/',
+      refresh_token: 'refresh-token',
+      expires_at: '2029-12-01T00:00:00.000Z',
+    });
+    const parsed = parseZidCredentials(serialized);
+    expect(parsed.access_token).toBe('tok_manager');
+    expect(parsed.authorization_token).toBe('tok_jwt');
+    expect(parsed.store_id).toBe('10042');
+    expect(parsed.store_url).toBe('https://shop.zid.store/');
+    expect(parsed.refresh_token).toBe('refresh-token');
+    expect(parsed.expires_at).toBe('2029-12-01T00:00:00.000Z');
+  });
+
+  it('round-trips legacy credentials through parse', () => {
     const serialized = serializeZidCredentials(VALID_CREDS);
     const parsed = parseZidCredentials(serialized);
     expect(parsed.access_token).toBe('tok_manager');

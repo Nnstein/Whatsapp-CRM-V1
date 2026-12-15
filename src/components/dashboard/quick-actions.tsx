@@ -3,11 +3,8 @@
 import Link from 'next/link'
 import { UserPlus, Briefcase, Radio, Zap } from 'lucide-react'
 import type { ComponentType } from 'react'
+import { cn } from '@/lib/utils'
 
-// Quick-action shortcuts. Each navigates to the page that owns the
-// relevant "create" flow. We deliberately don't try to auto-open any
-// modal on the target page — that'd require touching those pages,
-// which is out of scope here.
 interface Action {
   label: string
   href: string
@@ -16,10 +13,10 @@ interface Action {
 }
 
 const ACTIONS: Action[] = [
-  { label: 'New Contact', href: '/contacts', icon: UserPlus, tint: 'text-primary' },
-  { label: 'New Deal', href: '/pipelines', icon: Briefcase, tint: 'text-blue-400' },
-  { label: 'New Broadcast', href: '/broadcasts/new', icon: Radio, tint: 'text-amber-400' },
-  { label: 'New Automation', href: '/automations/new', icon: Zap, tint: 'text-primary' },
+  { label: 'New Contact', href: '/contacts', icon: UserPlus, tint: 'bg-primary-soft text-primary' },
+  { label: 'New Deal', href: '/pipelines', icon: Briefcase, tint: 'bg-emerald-500/10 text-emerald-600 dark:text-emerald-400' },
+  { label: 'New Broadcast', href: '/broadcasts/new', icon: Radio, tint: 'bg-amber-500/10 text-amber-600 dark:text-amber-400' },
+  { label: 'New Automation', href: '/automations/new', icon: Zap, tint: 'bg-violet-500/10 text-violet-600 dark:text-violet-400' },
 ]
 
 export function QuickActions() {
@@ -31,12 +28,12 @@ export function QuickActions() {
           <Link
             key={a.href}
             href={a.href}
-            className="group flex items-center gap-3 rounded-xl border border-border bg-card px-4 py-3 transition-colors hover:border-border hover:bg-muted/60"
+            className="group flex items-center gap-3 rounded-xl border border-border bg-card p-3 shadow-xs transition-all hover:border-primary/40 hover:bg-card hover:shadow-sm"
           >
-            <div className={`flex h-9 w-9 items-center justify-center rounded-lg bg-muted ${a.tint}`}>
+            <div className={cn("flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-transform group-hover:scale-105", a.tint)}>
               <Icon className="h-4 w-4" />
             </div>
-            <span className="text-sm font-medium text-foreground">{a.label}</span>
+            <span className="font-heading text-sm font-semibold tracking-tight text-foreground">{a.label}</span>
           </Link>
         )
       })}

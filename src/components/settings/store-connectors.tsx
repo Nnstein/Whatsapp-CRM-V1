@@ -11,8 +11,10 @@ import {
   ChevronRight,
   Eye,
   EyeOff,
+  ExternalLink,
   Loader2,
   ShoppingBag,
+  ShieldCheck,
   Trash2,
   Unplug,
   Wifi,
@@ -355,55 +357,71 @@ function ConnectorForm({
 
           <Separator />
 
-          {/* Credential fields */}
-          <div className="space-y-4">
-            <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
-              Credentials
-            </p>
-            {connector.fields.map((field) => (
-              <div key={field.key} className="space-y-1.5">
-                <Label htmlFor={`field-${field.key}`}>{field.label}</Label>
-                <div className="relative">
-                  <Input
-                    id={`field-${field.key}`}
-                    type={
-                      field.type === 'password' && !showField[field.key] ? 'password' : 'text'
-                    }
-                    placeholder={
-                      isSaved && !edited[field.key] ? 'Saved — enter to replace' : field.placeholder
-                    }
-                    value={getDisplayValue(field)}
-                    onChange={(e) => setValue(field.key, e.target.value)}
-                    disabled={!canEdit}
-                    className="pr-10"
-                    autoComplete="off"
-                    data-1p-ignore
-                  />
-                  {field.type === 'password' && (
-                    <button
-                      type="button"
-                      tabIndex={-1}
-                      onClick={() => toggleShow(field.key)}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                    >
-                      {showField[field.key] ? (
-                        <EyeOff className="size-4" />
-                      ) : (
-                        <Eye className="size-4" />
-                      )}
-                    </button>
+          {/* Zid uses OAuth; merchants never handle API tokens manually. */}
+          {connector.id === 'zid' ? (
+            <div className="rounded-xl border border-primary/20 bg-primary/5 p-4">
+              <div className="flex items-start gap-3">
+                <ShieldCheck className="mt-0.5 size-5 shrink-0 text-primary" />
+                <div>
+                  <p className="text-sm font-medium text-foreground">Secure Zid authorization</p>
+                  <p className="mt-1 text-xs leading-5 text-muted-foreground">
+                    You&apos;ll approve access on Zid, then return here automatically. Your
+                    Authorization Token, Manager Token, and refresh token are encrypted and
+                    stored server-side—never copied through the browser.
+                  </p>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                Credentials
+              </p>
+              {connector.fields.map((field) => (
+                <div key={field.key} className="space-y-1.5">
+                  <Label htmlFor={`field-${field.key}`}>{field.label}</Label>
+                  <div className="relative">
+                    <Input
+                      id={`field-${field.key}`}
+                      type={
+                        field.type === 'password' && !showField[field.key] ? 'password' : 'text'
+                      }
+                      placeholder={
+                        isSaved && !edited[field.key] ? 'Saved — enter to replace' : field.placeholder
+                      }
+                      value={getDisplayValue(field)}
+                      onChange={(e) => setValue(field.key, e.target.value)}
+                      disabled={!canEdit}
+                      className="pr-10"
+                      autoComplete="off"
+                      data-1p-ignore
+                    />
+                    {field.type === 'password' && (
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        onClick={() => toggleShow(field.key)}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                      >
+                        {showField[field.key] ? (
+                          <EyeOff className="size-4" />
+                        ) : (
+                          <Eye className="size-4" />
+                        )}
+                      </button>
+                    )}
+                  </div>
+                  {field.helpText && (
+                    <p className="text-xs text-muted-foreground">{field.helpText}</p>
                   )}
                 </div>
-                {field.helpText && (
-                  <p className="text-xs text-muted-foreground">{field.helpText}</p>
-                )}
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
 
           {connector.docsUrl && (
             <p className="text-xs text-muted-foreground">
-              Need help finding your credentials?{' '}
+              {connector.id === 'zid' ? 'Need help configuring your Zid app?' : 'Need help finding your credentials?'}{' '}
               <a
                 href={connector.docsUrl}
                 target="_blank"
@@ -440,32 +458,49 @@ function ConnectorForm({
           {/* Action row */}
           {canEdit && (
             <div className="flex flex-wrap items-center gap-2 pt-1">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={handleTest}
-                disabled={testing || saving}
-                id={`test-${connector.id}-connection`}
-              >
-                {testing ? (
-                  <Loader2 className="mr-1.5 size-3.5 animate-spin" />
-                ) : (
-                  <Wifi className="mr-1.5 size-3.5" />
-                )}
-                Test connection
-              </Button>
+              {connector.id === 'zid' && (
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => window.location.assign('/api/stores/zid/connect')}
+                  disabled={testing || saving}
+                  id="connect-zid"
+                >
+                  <ExternalLink className="mr-1.5 size-3.5" />
+                  {isSaved ? 'Reconnect with Zid' : 'Connect with Zid'}
+                </Button>
+              )}
 
-              <Button
-                type="button"
-                size="sm"
-                onClick={handleSave}
-                disabled={saving || testing}
-                id={`save-${connector.id}-connection`}
-              >
-                {saving && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
-                {isSaved ? 'Update' : 'Save connection'}
-              </Button>
+              {(connector.id !== 'zid' || isSaved) && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleTest}
+                  disabled={testing || saving}
+                  id={`test-${connector.id}-connection`}
+                >
+                  {testing ? (
+                    <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+                  ) : (
+                    <Wifi className="mr-1.5 size-3.5" />
+                  )}
+                  Test connection
+                </Button>
+              )}
+
+              {connector.id !== 'zid' && (
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={handleSave}
+                  disabled={saving || testing}
+                  id={`save-${connector.id}-connection`}
+                >
+                  {saving && <Loader2 className="mr-1.5 size-3.5 animate-spin" />}
+                  {isSaved ? 'Update' : 'Save connection'}
+                </Button>
+              )}
 
               {isSaved && connection && (
                 <Button
@@ -516,8 +551,15 @@ function ConnectorForm({
             </div>
           )}
 
-          {/* Webhook URL — shown after saving so the merchant can copy it into their store */}
-          {isSaved && connection.webhook_secret && (
+          {connector.id === 'zid' && isSaved && (
+            <p className="text-xs text-muted-foreground">
+              OAuth and product sync are ready to test. Automatic Zid order webhooks are not
+              configured yet.
+            </p>
+          )}
+
+          {/* Webhook URL — only for connectors with a supported manual receiver setup. */}
+          {isSaved && connector.id !== 'zid' && connection.webhook_secret && (
             <>
               <Separator />
               <div className="space-y-1.5">
@@ -565,6 +607,19 @@ function ConnectorForm({
 
 // ── Main panel ───────────────────────────────────────────────────
 
+const ZID_OAUTH_ERRORS: Record<string, string> = {
+  invalid_state: 'Your Zid authorization session expired or could not be verified. Please start again.',
+  authorization_denied: 'Zid authorization was not completed. Please try again.',
+  missing_code: 'Zid did not return an authorization code. Please try again.',
+  server_not_configured:
+    'Zid OAuth is not configured on this deployment. Set ZID_CLIENT_ID, ZID_CLIENT_SECRET, and APP_URL.',
+  token_exchange_failed: 'Zid could not exchange the authorization code. Please reconnect.',
+  invalid_token_response: 'Zid returned an incomplete token response. Please reconnect.',
+  store_verification_failed:
+    'Zid authorized the app, but the store identity could not be verified. Check the app scopes and reconnect.',
+  save_failed: 'Zid connected, but the CRM could not save the connection. Please reconnect.',
+};
+
 export function StoreConnectors() {
   const { accountRole, defaultCurrency } = useAuth();
   const canEdit = accountRole ? canEditSettings(accountRole) : false;
@@ -602,6 +657,26 @@ export function StoreConnectors() {
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const connected = url.searchParams.get('zid') === 'connected';
+    const errorCode = url.searchParams.get('zid_error');
+    if (!connected && !errorCode) return;
+
+    if (connected) {
+      toast.success('Zid connected and verified successfully.');
+    } else {
+      toast.error(
+        ZID_OAUTH_ERRORS[errorCode ?? ''] ?? 'Zid could not be connected. Please try again.',
+        { duration: 10_000 },
+      );
+    }
+
+    url.searchParams.delete('zid');
+    url.searchParams.delete('zid_error');
+    window.history.replaceState({}, '', `${url.pathname}${url.search}`);
+  }, []);
 
   function getConnection(connectorId: string) {
     return connections.find((c) => c.connector_type === connectorId);
@@ -746,7 +821,7 @@ export function StoreConnectors() {
               <div className="pt-2 space-y-3 border-t border-border/50">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-foreground text-xs">Test Webhook Builder</span>
-                  <span className="text-[10px] text-muted-foreground">Enter a customer's phone number to test cart auto-confirmation</span>
+                  <span className="text-[10px] text-muted-foreground">Enter a customer&apos;s phone number to test cart auto-confirmation</span>
                 </div>
 
                 <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
@@ -864,8 +939,8 @@ export function StoreConnectors() {
                         } else {
                           toast.error(data.error || 'Test webhook failed');
                         }
-                      } catch (err: any) {
-                        toast.error(err.message || 'Failed to send test webhook');
+                      } catch (err: unknown) {
+                        toast.error(err instanceof Error ? err.message : 'Failed to send test webhook');
                       } finally {
                         setSendingTestWebhook(false);
                       }
