@@ -311,6 +311,7 @@ export interface CatalogProduct {
   name: string;
   description: string | null;
   price: number;
+  sale_price?: number | null;
   currency: string;
   quantity?: string;
   categories?: string[];
@@ -322,6 +323,9 @@ export interface CatalogProduct {
   sort_order: number;
   store_connection_id?: string | null;
   external_product_id?: string | null;
+  meta_product_id?: string | null;
+  meta_retailer_id?: string | null;
+  meta_catalog_id?: string | null;
   meta_synced_at?: string | null;
   created_at: string;
   updated_at: string;

@@ -40,6 +40,7 @@ import {
 import type { MessageTemplate } from '@/types';
 import { isMessageTemplate } from '@/lib/whatsapp/template-row-guard';
 import { renderTemplateBody } from '@/lib/whatsapp/template-validators';
+import { resolveMetaProductRetailerIds } from '@/lib/catalog/meta-retailer-ids';
 
 export const MEDIA_KINDS = ['image', 'video', 'document', 'audio'] as const;
 export const VALID_MESSAGE_TYPES = [
@@ -381,6 +382,15 @@ export async function sendMessageToConversation(
     templateRow = data ?? null;
   }
 
+  const metaProductIds =
+    (messageType === 'product' || messageType === 'product_list') && config.meta_catalog_id
+      ? await resolveMetaProductRetailerIds(db, {
+          accountId,
+          catalogId: config.meta_catalog_id,
+          productIds: productIds!,
+        })
+      : (productIds ?? []);
+
   const attempt = async (phone: string): Promise<string> => {
     if (messageType === 'template') {
       const result = await sendTemplateMessage({
@@ -422,7 +432,7 @@ export async function sendMessageToConversation(
         accessToken,
         to: phone,
         catalogId: config.meta_catalog_id,
-        productRetailerId: productIds![0],
+        productRetailerId: metaProductIds[0],
         bodyText: contentText || undefined,
         footerText: footerText || undefined,
         contextMessageId,
@@ -448,7 +458,7 @@ export async function sendMessageToConversation(
         sections: [
           {
             title: 'Featured Products',
-            productRetailerIds: productIds!,
+            productRetailerIds: metaProductIds,
           },
         ],
         contextMessageId,

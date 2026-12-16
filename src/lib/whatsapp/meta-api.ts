@@ -1289,6 +1289,116 @@ export async function sendProductList(
   return { messageId: data.messages[0].id }
 }
 
+export interface MetaCatalogProduct {
+  id?: string
+  retailer_id?: string
+  name?: string
+  description?: string | null
+  price?: string | number | null
+  sale_price?: string | number | null
+  currency?: string | null
+  image_url?: string | null
+  additional_image_urls?: string[] | null
+  availability?: string | null
+  inventory?: number | null
+  category?: string | null
+}
+
+const META_CATALOG_PRODUCT_FIELDS = [
+  'id',
+  'retailer_id',
+  'name',
+  'description',
+  'price',
+  'sale_price',
+  'currency',
+  'image_url',
+  'additional_image_urls',
+  'availability',
+  'inventory',
+  'category',
+].join(',')
+
+const META_CATALOG_MAX_PAGES = 1000
+
+/**
+ * Fetch all product items from a Meta Commerce catalog using cursor pagination.
+ * Follows `after` only while both `paging.next` and `paging.cursors.after` exist,
+ * keeping authorization in the Bearer header rather than following `paging.next` URLs.
+ */
+export async function listMetaCatalogProducts(args: {
+  catalogId: string
+  accessToken: string
+}): Promise<MetaCatalogProduct[]> {
+  const products: MetaCatalogProduct[] = []
+  const seenCursors = new Set<string>()
+  const params = new URLSearchParams({
+    fields: META_CATALOG_PRODUCT_FIELDS,
+    limit: '100',
+  })
+  let after: string | null = null
+  let pages = 0
+
+  do {
+    if (after) params.set('after', after)
+    else params.delete('after')
+
+    const response = await fetch(
+      `${META_API_BASE}/${encodeURIComponent(args.catalogId)}/products?${params}`,
+      { headers: { Authorization: `Bearer ${args.accessToken}` } },
+    )
+    if (!response.ok) {
+      await throwMetaError(response, `Meta Catalog read error: ${response.status}`)
+    }
+
+    const page = (await response.json()) as {
+      data?: MetaCatalogProduct[]
+      paging?: { next?: string; cursors?: { after?: string } }
+    }
+    if (!Array.isArray(page.data)) {
+      throw new Error('Meta returned a malformed product page: data is not an array.')
+    }
+    products.push(...page.data)
+    pages++
+
+    const nextUrl = page.paging?.next
+    const cursor = page.paging?.cursors?.after?.trim()
+    const nextAfter = nextUrl && cursor ? cursor : null
+    if (!nextAfter) break
+    if (seenCursors.has(nextAfter)) {
+      throw new Error(`Meta Catalog read encountered a repeated pagination cursor: ${nextAfter}`)
+    }
+    if (pages >= META_CATALOG_MAX_PAGES) {
+      throw new Error('Meta Catalog read exceeded the 1,000-page safety limit.')
+    }
+    seenCursors.add(nextAfter)
+    after = nextAfter
+  } while (after)
+
+  return products
+}
+
+/**
+ * Convert a major-unit price into Meta Commerce integer minor units using the
+ * ISO-4217 exponent of the given currency (e.g. USD: 100, KWD: 1000, JPY: 1).
+ */
+export function toMetaMinorUnits(amount: number, currency: string): number {
+  if (!Number.isFinite(amount) || amount < 0) {
+    throw new Error('Meta product price must be a non-negative finite number.')
+  }
+  let exponent = 2
+  try {
+    exponent =
+      new Intl.NumberFormat('en', {
+        style: 'currency',
+        currency: currency.trim().toUpperCase(),
+      }).resolvedOptions().maximumFractionDigits ?? 2
+  } catch {
+    // Preserve the two-decimal fallback for malformed legacy currency codes.
+  }
+  return Math.round(amount * 10 ** exponent)
+}
+
 export interface SyncMetaProductItem {
   retailer_id: string
   name: string
@@ -1307,31 +1417,37 @@ export interface SyncProductToMetaCatalogArgs {
   catalogId: string
   accessToken: string
   product: SyncMetaProductItem
+  metaProductId?: string
 }
 
 /**
- * Upsert a single product to a Meta Commerce Manager Catalog via Graph API.
+ * Upsert a single product to a Meta Commerce Manager Catalog via Graph API,
+ * or update an already-linked Meta product node directly by `metaProductId`.
  */
 export async function syncProductToMetaCatalog(
   args: SyncProductToMetaCatalogArgs,
 ): Promise<{ id?: string; success: boolean }> {
-  const { catalogId, accessToken, product } = args
+  const { catalogId, accessToken, product, metaProductId } = args
 
+  const currency = product.currency || 'SAR'
   const payload: Record<string, unknown> = {
-    retailer_id: product.retailer_id,
     name: product.name,
     description: product.description || product.name,
     availability: product.availability || 'in stock',
     condition: product.condition || 'new',
-    price: Math.round(product.price * 100), // in cents
-    currency: product.currency || 'SAR',
+    price: toMetaMinorUnits(product.price, currency),
+    currency,
     image_url: product.image_url || 'https://placehold.co/600x600/png?text=Product',
   }
+  if (!metaProductId) payload.retailer_id = product.retailer_id
   if (product.brand) payload.brand = product.brand
   if (product.category) payload.category = product.category
   if (product.url) payload.url = product.url
 
-  const url = `${META_API_BASE}/${catalogId}/products`
+  const resource = metaProductId
+    ? encodeURIComponent(metaProductId)
+    : `${encodeURIComponent(catalogId)}/products`
+  const url = `${META_API_BASE}/${resource}`
   const response = await fetch(url, {
     method: 'POST',
     headers: {
@@ -1346,7 +1462,10 @@ export async function syncProductToMetaCatalog(
   }
 
   const data = await response.json().catch(() => ({}))
-  return { id: data.id ? String(data.id) : undefined, success: true }
+  return {
+    id: data.id ? String(data.id) : metaProductId,
+    success: true,
+  }
 }
 
 export interface SyncProductBatchArgs {

@@ -17,6 +17,7 @@ import {
   isRecipientNotAllowedError,
 } from '@/lib/whatsapp/phone-utils'
 import { supabaseAdmin } from './admin-client'
+import { resolveMetaProductRetailerIds } from '@/lib/catalog/meta-retailer-ids'
 
 // ------------------------------------------------------------
 // Flows-side Meta sender (interactive variants).
@@ -505,6 +506,12 @@ export async function engineSendProduct(
     throw new Error('Meta Catalog ID is required to send product messages')
   }
 
+  const metaProductIds = await resolveMetaProductRetailerIds(db, {
+    accountId: args.accountId,
+    catalogId: args.metaCatalogId,
+    productIds: args.productIds,
+  })
+
   const attempt = async (phone: string): Promise<string> => {
     if (args.productIds.length === 1) {
       const r = await sendSingleProduct({
@@ -512,7 +519,7 @@ export async function engineSendProduct(
         accessToken,
         to: phone,
         catalogId: args.metaCatalogId,
-        productRetailerId: args.productIds[0],
+        productRetailerId: metaProductIds[0],
         bodyText: args.bodyText,
         footerText: args.footerText,
       })
@@ -529,7 +536,7 @@ export async function engineSendProduct(
       sections: [
         {
           title: 'Featured Products',
-          productRetailerIds: args.productIds.slice(0, 30),
+          productRetailerIds: metaProductIds.slice(0, 30),
         },
       ],
     })

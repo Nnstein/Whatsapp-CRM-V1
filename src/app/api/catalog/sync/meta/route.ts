@@ -100,11 +100,14 @@ export async function POST(request: Request) {
     let failed = 0;
     const errors: string[] = [];
     const now = new Date().toISOString();
-    const syncedIds: string[] = [];
 
     for (const p of products) {
+      const sameCatalog = p.meta_catalog_id === catalogId;
+      const retailerId = sameCatalog && p.meta_retailer_id ? p.meta_retailer_id : p.id;
+      const metaProductId = sameCatalog && p.meta_product_id ? p.meta_product_id : undefined;
+
       const item: SyncMetaProductItem = {
-        retailer_id: p.id,
+        retailer_id: retailerId,
         name: p.name,
         description: p.description || p.name,
         price: Number(p.price) || 0,
@@ -116,13 +119,31 @@ export async function POST(request: Request) {
       };
 
       try {
-        await syncProductToMetaCatalog({
+        const result = await syncProductToMetaCatalog({
           catalogId,
           accessToken,
+          metaProductId,
           product: item,
         });
-        synced++;
-        syncedIds.push(p.id);
+        const { error: identityError } = await supabase
+          .from('catalog_products')
+          .update({
+            meta_product_id: result.id ?? metaProductId ?? null,
+            meta_retailer_id: retailerId,
+            meta_catalog_id: catalogId,
+            meta_synced_at: now,
+          })
+          .eq('id', p.id)
+          .eq('account_id', accountId);
+
+        if (identityError) {
+          failed++;
+          errors.push(
+            `"${p.name}": Meta accepted the product but Prima could not save its identity: ${identityError.message}`,
+          );
+        } else {
+          synced++;
+        }
       } catch (err) {
         failed++;
         const msg = err instanceof Error ? err.message : String(err);
@@ -134,14 +155,6 @@ export async function POST(request: Request) {
       if (products.length > 1) {
         await new Promise((res) => setTimeout(res, 50));
       }
-    }
-
-    // 4. Batch update meta_synced_at for synced products
-    if (syncedIds.length > 0) {
-      await supabase
-        .from('catalog_products')
-        .update({ meta_synced_at: now })
-        .in('id', syncedIds);
     }
 
     return NextResponse.json({

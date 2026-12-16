@@ -20,7 +20,8 @@ import {
   ShieldCheck,
   FolderOpen,
   ShoppingBag,
-  RefreshCw,
+  Download,
+  Upload,
 } from 'lucide-react';
 import { createClient } from '@/lib/supabase/client';
 import { useAuth } from '@/hooks/use-auth';
@@ -77,6 +78,7 @@ export function WhatsAppConfig() {
   const [metaCatalogId, setMetaCatalogId] = useState('');
   const [tokenEdited, setTokenEdited] = useState(false);
   const [syncingCatalogId, setSyncingCatalogId] = useState<string | null>(null);
+  const [importingCatalogId, setImportingCatalogId] = useState<string | null>(null);
 
   // Inbox groups (migration 039): preset + custom vocabulary, and
   // the number currently being grouped in the picker dialog.
@@ -175,6 +177,35 @@ export function WhatsAppConfig() {
     setEditingConfig(null);
   }
 
+  async function handleImportCatalog(configId: string) {
+    try {
+      setImportingCatalogId(configId);
+      const res = await fetch('/api/catalog/import/meta', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config_id: configId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || 'Failed to import products from Meta');
+        return;
+      }
+      const summary = `${data.created} created, ${data.updated} updated, ${data.skipped} skipped, ${data.failed} failed`;
+      if (data.total === 0) {
+        toast.info('The selected Meta catalog contains no products.');
+      } else if (data.failed > 0 || data.skipped > 0) {
+        toast.warning(`Meta import finished: ${summary}.`);
+      } else {
+        toast.success(`Meta import complete: ${summary}.`);
+      }
+      if (accountId) await fetchConfigs(accountId);
+    } catch {
+      toast.error('Network error while importing products from Meta');
+    } finally {
+      setImportingCatalogId(null);
+    }
+  }
+
   async function handleSyncCatalog(configId?: string) {
     try {
       setSyncingCatalogId(configId || 'default');
@@ -185,22 +216,19 @@ export function WhatsAppConfig() {
       });
       const data = await res.json();
       if (!res.ok) {
-        toast.error(data.error || 'Failed to sync catalog to Meta');
+        toast.error(data.error || 'Failed to upload catalog to Meta');
         return;
       }
       if (data.synced === 0 && data.total === 0) {
-        toast.info('No active catalog products found to sync.');
+        toast.info('No active catalog products found to upload.');
       } else if (data.failed > 0) {
-        toast.warning(
-          `Synced ${data.synced} products to Meta (${data.failed} failed). Check console/logs for details.`
-        );
+        toast.warning(`Uploaded ${data.synced} products to Meta (${data.failed} failed).`);
       } else {
-        toast.success(`Successfully synced all ${data.synced} products to Meta Commerce Catalog! 🎉`);
+        toast.success(`Successfully uploaded ${data.synced} products to Meta Commerce Catalog.`);
       }
-      if (accountId) fetchConfigs(accountId);
-    } catch (err) {
-      console.error('handleSyncCatalog error:', err);
-      toast.error('Network error while syncing catalog');
+      if (accountId) await fetchConfigs(accountId);
+    } catch {
+      toast.error('Network error while uploading catalog to Meta');
     } finally {
       setSyncingCatalogId(null);
     }
@@ -636,20 +664,36 @@ export function WhatsAppConfig() {
                           </div>
                           <div className="flex items-center gap-1.5">
                             {cfg.meta_catalog_id && (
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                onClick={() => handleSyncCatalog(cfg.id)}
-                                disabled={syncingCatalogId === cfg.id}
-                                className="h-7 text-xs border-primary/30 text-primary hover:bg-primary/10"
-                              >
-                                {syncingCatalogId === cfg.id ? (
-                                  <Loader2 className="size-3 animate-spin mr-1" />
-                                ) : (
-                                  <RefreshCw className="size-3 mr-1" />
-                                )}
-                                Sync Products to Meta
-                              </Button>
+                              <>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => handleImportCatalog(cfg.id)}
+                                  disabled={importingCatalogId === cfg.id || syncingCatalogId === cfg.id}
+                                  className="h-7 text-xs border-primary/30 text-primary hover:bg-primary/10"
+                                >
+                                  {importingCatalogId === cfg.id ? (
+                                    <Loader2 className="size-3 animate-spin mr-1" />
+                                  ) : (
+                                    <Download className="size-3 mr-1" />
+                                  )}
+                                  Import from Meta
+                                </Button>
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={() => handleSyncCatalog(cfg.id)}
+                                  disabled={syncingCatalogId === cfg.id || importingCatalogId === cfg.id}
+                                  className="h-7 text-xs border-primary/30 text-primary hover:bg-primary/10"
+                                >
+                                  {syncingCatalogId === cfg.id ? (
+                                    <Loader2 className="size-3 animate-spin mr-1" />
+                                  ) : (
+                                    <Upload className="size-3 mr-1" />
+                                  )}
+                                  Upload Products to Meta
+                                </Button>
+                              </>
                             )}
                             <Button
                               variant="outline"
