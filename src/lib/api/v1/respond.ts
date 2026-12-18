@@ -23,6 +23,7 @@ export type ApiErrorCode =
   | 'rate_limited' // per-key budget exhausted
   | 'bad_request' // malformed input
   | 'not_found'
+  | 'conflict'
   | 'internal';
 
 /**
@@ -63,6 +64,16 @@ export function forbidden(message: string): ApiError {
 /** 400 — bad input. */
 export function badRequest(message: string): ApiError {
   return new ApiError('bad_request', message, 400);
+}
+
+/** 404 — missing resource. */
+export function notFound(message = 'Not found'): ApiError {
+  return new ApiError('not_found', message, 404);
+}
+
+/** 409 — resource state conflict (e.g. modifying an active draft-locked resource). */
+export function conflict(message: string): ApiError {
+  return new ApiError('conflict', message, 409);
 }
 
 /** 429 — built from a `checkRateLimit` miss, with the standard headers. */

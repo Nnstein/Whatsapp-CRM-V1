@@ -12,6 +12,18 @@ describe('isApiScope', () => {
     for (const s of API_SCOPES) expect(isApiScope(s)).toBe(true);
   });
 
+  it('includes draft-only agent and read scopes', () => {
+    for (const s of [
+      'automations:draft',
+      'flows:draft',
+      'templates:read',
+      'tags:manage',
+    ] as const) {
+      expect(isApiScope(s)).toBe(true);
+      expect(SCOPE_DESCRIPTIONS[s]).toBeTruthy();
+    }
+  });
+
   it('rejects unknown strings and non-strings', () => {
     expect(isApiScope('messages:delete')).toBe(false);
     expect(isApiScope('')).toBe(false);
