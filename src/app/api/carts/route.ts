@@ -24,10 +24,12 @@ export async function GET(request: Request) {
       .from('whatsapp_carts')
       .select(`
         id, status, checkout_note, store_order_id, confirmed_at, created_at, updated_at,
+        meta_message_id, meta_catalog_id,
         conversation_id,
         contact:contacts(id, name, phone),
         items:whatsapp_cart_items(
-          id, product_id, product_name, product_price, variant_label, quantity, created_at
+          id, product_id, product_name, product_price, variant_label, quantity, created_at,
+          product_retailer_id, currency
         )
       `)
       .eq('account_id', accountId)
@@ -80,10 +82,12 @@ export async function POST(request: Request) {
       .from('whatsapp_carts')
       .select(`
         id, status, checkout_note, store_order_id, confirmed_at, created_at, updated_at,
+        meta_message_id, meta_catalog_id,
         conversation_id,
         contact:contacts(id, name, phone),
         items:whatsapp_cart_items(
-          id, product_id, product_name, product_price, variant_label, quantity, created_at
+          id, product_id, product_name, product_price, variant_label, quantity, created_at,
+          product_retailer_id, currency
         )
       `)
       .eq('account_id', accountId)
@@ -113,10 +117,12 @@ export async function POST(request: Request) {
       })
       .select(`
         id, status, checkout_note, store_order_id, confirmed_at, created_at, updated_at,
+        meta_message_id, meta_catalog_id,
         conversation_id,
         contact:contacts(id, name, phone),
         items:whatsapp_cart_items(
-          id, product_id, product_name, product_price, variant_label, quantity, created_at
+          id, product_id, product_name, product_price, variant_label, quantity, created_at,
+          product_retailer_id, currency
         )
       `)
       .single();

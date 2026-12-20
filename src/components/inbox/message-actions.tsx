@@ -1,7 +1,8 @@
 "use client";
 
 import { useState, type ReactNode } from "react";
-import { CornerUpLeft, Copy, SmilePlus } from "lucide-react";
+import { CornerUpLeft, Copy, MoreHorizontal, SmilePlus } from "lucide-react";
+import { copyMessageToClipboard } from "./message-copy";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import {
@@ -48,16 +49,11 @@ export function MessageActions({
   };
 
   const handleCopy = async () => {
-    const text = message.content_text ?? "";
-    if (!text) {
-      toast.error("Nothing to copy");
-      return;
-    }
     try {
-      await navigator.clipboard.writeText(text);
-      toast.success("Copied");
-    } catch {
-      toast.error("Copy failed");
+      const copied = await copyMessageToClipboard(message);
+      toast.success(copied === "image" ? "Image copied" : "Copied");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Copy failed");
     }
     setTouchOpen(false);
   };
@@ -137,11 +133,23 @@ export function MessageActions({
           type="button"
           onClick={handleCopy}
           className="flex h-5 w-5 items-center justify-center rounded-full text-popover-foreground hover:bg-muted hover:text-foreground"
-          aria-label="Copy"
+          aria-label={message.content_type === "image" && message.media_url ? "Copy image" : "Copy"}
         >
           <Copy className="h-3.5 w-3.5" />
         </button>
       </div>
+        <button
+          type="button"
+          aria-label="Message actions"
+          aria-expanded={touchOpen}
+          onClick={() => setTouchOpen((open) => !open)}
+          className={cn(
+            "absolute top-1 z-10 flex h-6 w-6 items-center justify-center rounded-full border border-border bg-popover/90 text-muted-foreground shadow-sm hover:bg-muted hover:text-foreground",
+            isAgent ? "-left-8" : "-right-8",
+          )}
+        >
+          <MoreHorizontal className="h-4 w-4" />
+        </button>
       </div>
     </div>
   );

@@ -13,10 +13,13 @@ import {
   LayoutTemplate,
   ImageOff,
   CornerDownLeft,
+  ShoppingCart,
 } from "lucide-react";
+import { formatMetaMoney } from "@/lib/whatsapp/meta-order";
 import { format } from "date-fns";
 import { ReplyQuote } from "./reply-quote";
 import { MessageReactions } from "./message-reactions";
+import { ImageLightbox } from "./image-lightbox";
 
 interface MessageBubbleProps {
   message: Message;
@@ -107,10 +110,9 @@ function MediaImage({ url, alt }: { url: string; alt: string }) {
   }
 
   return (
-    <img
+    <ImageLightbox
       src={src ?? ""}
       alt={alt}
-      className="max-h-64 max-w-60 rounded-lg object-cover"
       onError={() => setError(true)}
     />
   );
@@ -228,6 +230,50 @@ function MessageContent({ message }: { message: Message }) {
           <p className="whitespace-pre-wrap break-words text-sm">
             {message.content_text || "[Interactive reply]"}
           </p>
+        </div>
+      );
+    }
+
+    case "order": {
+      const order = message.order_data;
+      if (!order) {
+        return (
+          <p className="whitespace-pre-wrap break-words text-sm">
+            {message.content_text || "WhatsApp cart"}
+          </p>
+        );
+      }
+      const quantity = order.product_items.reduce((sum, item) => sum + item.quantity, 0);
+      return (
+        <div className="w-64 max-w-full">
+          <div className="mb-2 flex items-center gap-2 text-sm font-medium">
+            <ShoppingCart className="h-4 w-4 text-primary" />
+            <span>WhatsApp cart</span>
+            <span className="text-xs text-muted-foreground">
+              {quantity} {quantity === 1 ? "item" : "items"}
+            </span>
+          </div>
+          <div className="space-y-1.5">
+            {order.product_items.map((item) => (
+              <div key={item.product_retailer_id} className="flex items-start justify-between gap-3 text-sm">
+                <span className="min-w-0 break-words">
+                  {item.quantity} × {item.product_name}
+                </span>
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  {formatMetaMoney(item.item_price * item.quantity, item.currency)}
+                </span>
+              </div>
+            ))}
+          </div>
+          <div className="mt-2 flex items-center justify-between border-t border-border/60 pt-2 text-sm font-medium">
+            <span>Estimated total</span>
+            <span>{formatMetaMoney(order.total, order.currency)}</span>
+          </div>
+          {order.text && (
+            <p className="mt-2 whitespace-pre-wrap break-words text-xs text-muted-foreground">
+              {order.text}
+            </p>
+          )}
         </div>
       );
     }

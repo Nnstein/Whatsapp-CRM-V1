@@ -10,6 +10,12 @@ import { dispatchInboundToAiReply } from '@/lib/ai/auto-reply'
 import { dispatchCartIntent } from '@/lib/ai/cart-intent'
 import { dispatchHandoffIntent } from '@/lib/ai/handoff-intent'
 import { dispatchContactEnrichment } from '@/lib/ai/extract-contact'
+import {
+  formatMetaOrderPreview,
+  parseMetaOrder,
+  syncMetaOrderCart,
+  type MetaOrderData,
+} from '@/lib/whatsapp/meta-order'
 import { detectLanguageFromText } from '@/lib/i18n/language-detector'
 import { loadAiConfig } from '@/lib/ai/config'
 import { dispatchWebhookEvent } from '@/lib/webhooks/deliver'
@@ -51,6 +57,8 @@ interface WhatsAppMessage {
   sticker?: { id: string; mime_type: string }
   location?: { latitude: number; longitude: number; name?: string; address?: string }
   reaction?: { message_id: string; emoji: string }
+  /** Native Commerce cart submitted by the customer in WhatsApp. */
+  order?: unknown
   /**
    * Set when the customer taps a button or list row on an interactive
    * message we sent. `button_reply.id` / `list_reply.id` is whatever id
@@ -616,11 +624,31 @@ async function processMessage(
   }
 
   // Parse message content based on type
-  const { contentText, mediaUrl, mediaType, interactiveReplyId } =
-    await parseMessageContent(message, accessToken)
+  const parsedMessage = await parseMessageContent(message, accessToken)
+  const { mediaUrl, mediaType, interactiveReplyId } = parsedMessage
+  let contentText = parsedMessage.contentText
+  let orderData = parsedMessage.orderData
+
+  // A native WhatsApp order is also the customer's current open cart. Resolve
+  // imported Prima products and persist the exact snapshot atomically. If the
+  // cart write fails, retain the order message with its raw retailer IDs.
+  if (message.type === 'order' && orderData) {
+    try {
+      orderData = await syncMetaOrderCart(supabaseAdmin(), {
+        accountId,
+        contactId: contactRecord.id,
+        conversationId: conversation.id,
+        metaMessageId: message.id,
+        order: orderData,
+      })
+    } catch (error) {
+      console.error('[webhook] native order cart sync failed:', error)
+    }
+    contentText = formatMetaOrderPreview(orderData)
+  }
 
   // Auto-detect contact language (Gulf Arabic, Hindi, English) and enrich contact record
-  if (contentText && contactRecord?.id) {
+  if (message.type !== 'order' && contentText && contactRecord?.id) {
     const detectedLang = detectLanguageFromText(contentText)
     await supabaseAdmin()
       .from('contacts')
@@ -660,7 +688,7 @@ async function processMessage(
   // allowed value so the INSERT doesn't fail with a constraint error.
   const ALLOWED_CONTENT_TYPES = new Set([
     'text', 'image', 'document', 'audio', 'video',
-    'location', 'template', 'interactive',
+    'location', 'template', 'interactive', 'order',
   ])
   const contentType = ALLOWED_CONTENT_TYPES.has(message.type)
     ? message.type
@@ -695,6 +723,7 @@ async function processMessage(
     // the column; null for every other content_type so existing inserts
     // behave identically.
     interactive_reply_id: interactiveReplyId,
+    order_data: orderData,
   })
 
   if (msgError) {
@@ -760,7 +789,7 @@ async function processMessage(
           }
         : {
             kind: 'text',
-            text: contentText ?? message.text?.body ?? '',
+            text: message.type === 'order' ? '' : (contentText ?? message.text?.body ?? ''),
             meta_message_id: message.id,
           },
     isFirstInboundMessage,
@@ -772,7 +801,7 @@ async function processMessage(
   // message all exist before any step — including send_message — runs.
   // Fire-and-forget: a slow or failing automation must not block the
   // webhook's 200 OK response to Meta.
-  const inboundText = contentText ?? message.text?.body ?? ''
+  const inboundText = message.type === 'order' ? '' : (contentText ?? message.text?.body ?? '')
   const automationTriggers: (
     | 'new_contact_created'
     | 'first_inbound_message'
@@ -899,6 +928,7 @@ async function parseMessageContent(
    * tap with the right affordance. Null for everything else.
    */
   interactiveReplyId: string | null
+  orderData: MetaOrderData | null
 }> {
   // LAZY media URL: skip the synchronous Meta verification call in the
   // webhook path. The /api/whatsapp/media/[mediaId] proxy already
@@ -917,6 +947,7 @@ async function parseMessageContent(
     mediaUrl: null,
     mediaType: null,
     interactiveReplyId: null,
+    orderData: null,
   }
 
   switch (message.type) {
@@ -992,6 +1023,13 @@ async function parseMessageContent(
 
     case 'reaction':
       return { ...empty, contentText: message.reaction?.emoji || null }
+
+    case 'order': {
+      const orderData = parseMetaOrder(message.order)
+      return orderData
+        ? { ...empty, contentText: formatMetaOrderPreview(orderData), orderData }
+        : { ...empty, contentText: '[WhatsApp cart: unreadable order payload]' }
+    }
 
     case 'interactive': {
       // The customer tapped a reply button or a list row on a message

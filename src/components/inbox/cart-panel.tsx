@@ -20,6 +20,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useAuth } from "@/hooks/use-auth";
+import { formatMetaMoney } from "@/lib/whatsapp/meta-order";
+import { createClient } from "@/lib/supabase/client";
+import {
+  subscribeToCartChanges,
+  type CartRealtimeClient,
+} from "./cart-realtime";
 
 export interface CartItem {
   id: string;
@@ -28,6 +34,8 @@ export interface CartItem {
   product_price: number;
   variant_label: string | null;
   quantity: number;
+  product_retailer_id?: string | null;
+  currency?: string | null;
 }
 
 export interface CartData {
@@ -36,6 +44,8 @@ export interface CartData {
   checkout_note: string | null;
   items: CartItem[];
   conversation_id: string | null;
+  meta_message_id?: string | null;
+  meta_catalog_id?: string | null;
 }
 
 export interface CartPanelProps {
@@ -84,6 +94,15 @@ export function CartPanel({ contactId, conversationId }: CartPanelProps) {
     setLoading(true);
     fetchCart();
   }, [fetchCart]);
+
+  useEffect(() => {
+    const client = createClient();
+    return subscribeToCartChanges(
+      client as unknown as CartRealtimeClient,
+      contactId,
+      () => { void fetchCart(); },
+    );
+  }, [contactId, fetchCart]);
 
   async function openAddModal() {
     setAddModalOpen(true);
@@ -214,6 +233,7 @@ export function CartPanel({ contactId, conversationId }: CartPanelProps) {
     0
   );
 
+  const cartCurrency = items[0]?.currency || defaultCurrency;
   const selectedProduct = catalogProducts.find((p) => p.id === selectedProductId);
 
   return (
@@ -276,9 +296,9 @@ export function CartPanel({ contactId, conversationId }: CartPanelProps) {
                       )}
                     </p>
                     <p className="text-[10px] text-muted-foreground">
-                      {item.quantity} × {item.product_price.toFixed(2)} ={" "}
+                      {item.quantity} × {formatMetaMoney(item.product_price, item.currency || defaultCurrency)} ={" "}
                       <span className="font-medium text-foreground">
-                        {(item.quantity * item.product_price).toFixed(2)}
+                        {formatMetaMoney(item.quantity * item.product_price, item.currency || defaultCurrency)}
                       </span>
                     </p>
                   </div>
@@ -299,7 +319,7 @@ export function CartPanel({ contactId, conversationId }: CartPanelProps) {
             {/* Total */}
             <div className="pt-2 border-t border-border flex items-center justify-between text-xs font-semibold text-foreground">
               <span>Total:</span>
-              <span>{total.toFixed(2)}</span>
+              <span>{formatMetaMoney(total, cartCurrency)}</span>
             </div>
 
             {/* Action buttons */}

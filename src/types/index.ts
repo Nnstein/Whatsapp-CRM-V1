@@ -1,4 +1,5 @@
 import type { AccountRole } from "@/lib/auth/roles";
+import type { MetaOrderData } from "@/lib/whatsapp/meta-order";
 
 export interface Profile {
   id: string;
@@ -223,7 +224,9 @@ export type ContentType =
   | 'location'
   | 'template'
   /** Customer tapped a reply button or list row on a message we sent. */
-  | 'interactive';
+  | 'interactive'
+  /** Customer submitted a native WhatsApp catalog cart. */
+  | 'order';
 export type MessageStatus = 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
 
 export interface Message {
@@ -246,6 +249,8 @@ export interface Message {
    * cue (renders with a "↩ button reply" affordance).
    */
   interactive_reply_id?: string;
+  /** Native WhatsApp cart payload, enriched with matching Prima product names. */
+  order_data?: MetaOrderData | null;
   /**
    * Provenance of this message. Added by migration 045_chat_import.
    * 'api'               — received/sent via WhatsApp Cloud API (default for all messages pre-migration).
