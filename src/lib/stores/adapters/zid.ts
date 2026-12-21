@@ -9,6 +9,44 @@ import { parseZidCredentials } from '../zid/client';
 
 const ZID_API_BASE = 'https://api.zid.sa/v1';
 
+function resolveLocalizedText(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed || null;
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const preferred = [record.ar, record.en, ...Object.values(record)];
+    for (const candidate of preferred) {
+      if (typeof candidate === 'string') {
+        const trimmed = candidate.trim();
+        if (trimmed) return trimmed;
+      }
+    }
+  }
+  return null;
+}
+
+function extractZidImageUrl(img: unknown): string | null {
+  if (typeof img === 'string') {
+    const trimmed = img.trim();
+    return trimmed || null;
+  }
+  if (img && typeof img === 'object') {
+    const record = img as Record<string, unknown>;
+    for (const key of ['url', 'full_size', 'large', 'medium', 'small', 'thumbnail']) {
+      const candidate = record[key];
+      if (typeof candidate === 'string' && candidate.trim()) {
+        return candidate.trim();
+      }
+    }
+    if (record.image !== undefined) {
+      return extractZidImageUrl(record.image);
+    }
+  }
+  return null;
+}
+
 export const zidAdapter: UniversalStoreAdapter = {
   id: 'zid',
   label: 'Zid',
@@ -32,9 +70,11 @@ export const zidAdapter: UniversalStoreAdapter = {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${authToken.replace(/^bearer\s+/i, '')}`,
       'X-Manager-Token': managerToken,
+      'Access-Token': managerToken,
       Role: 'Manager',
       'Content-Type': 'application/json',
       Accept: 'application/json',
+      'Accept-Language': 'en',
     };
     if (parsedCreds.store_id) {
       headers['Store-Id'] = parsedCreds.store_id.trim();
@@ -49,7 +89,7 @@ export const zidAdapter: UniversalStoreAdapter = {
     const rawProducts: any[] = [];
     for (let page = 1; page <= MAX_PAGES; page++) {
       const response = await fetch(
-        `${ZID_API_BASE}/managers/store/products?page=${page}&per_page=${PER_PAGE}`,
+        `${ZID_API_BASE}/products/?page=${page}&page_size=${PER_PAGE}`,
         {
           method: 'GET',
           headers,
@@ -58,15 +98,21 @@ export const zidAdapter: UniversalStoreAdapter = {
       );
 
       if (!response.ok) {
+        const errSnippet = (await response.text().catch(() => '')).slice(0, 300);
         // Page 1 failing is fatal — that's where auth/permission errors
         // surface, and there's nothing partial to salvage. A LATER page
         // failing shouldn't nuke an otherwise-good sync: keep what we
         // already pulled and stop paginating.
         if (page === 1) {
+          console.error(
+            `[zid] fetchProducts page 1 failed (HTTP ${response.status}):`,
+            errSnippet,
+          );
           throw new Error(`Zid API error (HTTP ${response.status}) when fetching products (page 1).`);
         }
         console.warn(
           `[zid] page ${page} failed (HTTP ${response.status}); syncing ${rawProducts.length} products from earlier pages.`,
+          errSnippet,
         );
         break;
       }
@@ -82,41 +128,34 @@ export const zidAdapter: UniversalStoreAdapter = {
 
       rawProducts.push(...pageProducts);
 
-      // Short or empty page → we've reached the end of the catalog.
-      if (pageProducts.length < PER_PAGE) break;
+      // Short or empty page (or explicit null next pointer) → end of catalog.
+      if (pageProducts.length < PER_PAGE || body?.next === null) break;
     }
 
     return rawProducts.map((p: any): NormalizedProduct => {
       // Resolve localized name
-      let name = 'Unnamed Product';
-      if (typeof p.name === 'string') name = p.name;
-      else if (p.name && typeof p.name === 'object') {
-        name = p.name.ar || p.name.en || Object.values(p.name)[0] || 'Unnamed Product';
-      }
+      const name = resolveLocalizedText(p.name) ?? 'Unnamed Product';
 
-      // Resolve description
-      let description: string | null = null;
-      if (typeof p.description === 'string') description = p.description;
-      else if (p.description && typeof p.description === 'object') {
-        description = p.description.ar || p.description.en || null;
-      }
+      // Resolve description (fallback to short_description when description is absent/empty)
+      const description =
+        resolveLocalizedText(p.description) ?? resolveLocalizedText(p.short_description);
 
       // Resolve price
       const price = typeof p.price === 'number' ? p.price : parseFloat(String(p.price || '0')) || 0;
 
-      // Resolve primary image
-      let imageUrl: string | null = null;
-      if (Array.isArray(p.images) && p.images.length > 0) {
-        imageUrl = typeof p.images[0] === 'string' ? p.images[0] : p.images[0]?.url || p.images[0]?.image || null;
-      } else if (typeof p.image === 'string') {
-        imageUrl = p.image;
-      }
+      // Resolve primary image (Zid nests image URLs under images[0].image.full_size, etc.)
+      const imageUrl =
+        Array.isArray(p.images) && p.images.length > 0
+          ? extractZidImageUrl(p.images[0])
+          : extractZidImageUrl(p.image);
 
       // Resolve variants
       const variants: Array<{ label: string; priceModifier?: number }> = [];
       if (Array.isArray(p.variants)) {
         for (const v of p.variants) {
-          const vName = typeof v.name === 'string' ? v.name : v.name?.ar || v.name?.en || String(v.id || '');
+          const vName =
+            resolveLocalizedText(v.name) ??
+            (v.id !== undefined && v.id !== null ? String(v.id) : null);
           if (vName) variants.push({ label: vName, priceModifier: v.price ? Number(v.price) - price : 0 });
         }
       }
@@ -125,7 +164,7 @@ export const zidAdapter: UniversalStoreAdapter = {
       const tags: string[] = [];
       if (Array.isArray(p.categories)) {
         for (const cat of p.categories) {
-          const cName = typeof cat.name === 'string' ? cat.name : cat.name?.ar || cat.name?.en;
+          const cName = resolveLocalizedText(cat.name);
           if (cName) tags.push(cName);
         }
       }
@@ -139,7 +178,7 @@ export const zidAdapter: UniversalStoreAdapter = {
         imageUrl,
         variants,
         tags,
-        isActive: p.is_active !== false && p.is_published !== false,
+        isActive: p.is_draft !== true && p.is_active !== false && p.is_published !== false,
       };
     });
   },
