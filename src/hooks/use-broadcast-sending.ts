@@ -6,6 +6,7 @@ import { createClient } from '@/lib/supabase/client';
 import { useAuth } from '@/hooks/use-auth';
 import { Contact, MessageTemplate } from '@/types';
 import { sanitizePhoneForMeta } from '@/lib/whatsapp/phone-utils';
+import { getBroadcastEligibility } from '@/lib/whatsapp/broadcast-eligibility';
 
 export type CustomFieldOperator = 'is' | 'is_not' | 'contains';
 
@@ -348,10 +349,13 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
 
       // ── Step 1: Resolve audience contacts ─────────────────────────
       setProgress(5);
-      const contacts = await resolveAudience(payload.audience);
+      const audienceContacts = await resolveAudience(payload.audience);
+      const contacts = audienceContacts.filter((contact) =>
+        getBroadcastEligibility(contact, { category: payload.template.category }).eligible
+      );
 
       if (contacts.length === 0) {
-        throw new Error('No contacts found for this audience.');
+        throw new Error('No contacts with valid marketing consent found for this audience.');
       }
 
       // ── Step 2: Create broadcast row ──────────────────────────────
@@ -377,6 +381,7 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
         }
       }
 
+      const idempotencyKey = crypto.randomUUID();
       const { data: broadcast, error: broadcastError } = await supabase
         .from('broadcasts')
         .insert({
@@ -386,6 +391,10 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
           name: payload.name,
           template_name: payload.template.name,
           template_language: payload.template.language ?? 'en_US',
+          template_id: payload.template.id,
+          idempotency_key: idempotencyKey,
+          header_media_url: payload.headerMediaUrl ?? null,
+          body_parameter_values: payload.variables,
           template_variables: payload.variables,
           audience_filter: {
             type: payload.audience.type,
@@ -507,6 +516,8 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
               template_name: payload.template.name,
               template_language: payload.template.language ?? 'en_US',
               whatsapp_config_id: resolvedConfigId,
+              broadcast_id: broadcast.id,
+              idempotency_key: idempotencyKey,
             }),
           });
 

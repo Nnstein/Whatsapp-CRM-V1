@@ -2,10 +2,12 @@ import { describe, it, expect } from "vitest";
 import {
   matchReplyId,
   matchesKeywordTrigger,
+  prioritizeEntryFlows,
   isAutoAdvancing,
   isSuspending,
   isTerminal,
   evaluateConditionPredicate,
+  startFlowForContact,
 } from "./engine";
 
 describe("matchReplyId", () => {
@@ -140,6 +142,17 @@ describe("matchesKeywordTrigger", () => {
     const cfg = { keywords: ["", "support", ""] };
     expect(matchesKeywordTrigger("support center", cfg)).toBe(true);
     expect(matchesKeywordTrigger("nope", cfg)).toBe(false);
+  });
+});
+
+describe("entry-flow priority", () => {
+  it("puts first-inbound flows ahead of older keyword flows", () => {
+    const keyword = { id: "keyword", trigger_type: "keyword" };
+    const first = { id: "first", trigger_type: "first_inbound_message" };
+    expect(prioritizeEntryFlows([keyword, first], true).map((flow) => flow.id)).toEqual([
+      "first",
+      "keyword",
+    ]);
   });
 });
 
@@ -295,5 +308,110 @@ describe("evaluateConditionPredicate", () => {
         configValue: "anything",
       }),
     ).toBe(false);
+  });
+});
+
+describe("startFlowForContact", () => {
+  const input = {
+    accountId: "account-1",
+    userId: "user-1",
+    contactId: "contact-1",
+    conversationId: "conversation-1",
+    flowId: "flow-1",
+    source: "broadcast_reply" as const,
+    message: { kind: "text" as const, text: "Hello", meta_message_id: "wamid.1" },
+  };
+
+  function makeDb(options: {
+    activeRun?: Record<string, unknown> | null;
+    flow?: Record<string, unknown> | null;
+    nodes?: Record<string, unknown>[];
+  }) {
+    const inserts: Record<string, unknown>[] = [];
+    const run = {
+      id: "run-new",
+      account_id: "account-1",
+      user_id: "user-1",
+      contact_id: "contact-1",
+      conversation_id: "conversation-1",
+      status: "active",
+      vars: {},
+      reprompt_count: 0,
+    };
+    const db = {
+      from(table: string) {
+        const builder: Record<string, unknown> = {};
+        builder.select = () => builder;
+        builder.eq = () => builder;
+        builder.order = () => builder;
+        builder.limit = () => Promise.resolve({
+          data: table === "flow_runs" && options.activeRun ? [options.activeRun] : [],
+          error: null,
+        });
+        builder.maybeSingle = () => Promise.resolve({
+          data: table === "flows" ? options.flow ?? null : run,
+          error: null,
+        });
+        builder.insert = (payload: Record<string, unknown>) => {
+          if (table === "flow_runs") inserts.push(payload);
+          if (table === "flow_run_events") return Promise.resolve({ error: null });
+          Object.assign(run, payload);
+          return builder;
+        };
+        builder.update = () => ({ eq: () => Promise.resolve({ error: null }) });
+        if (table === "flow_nodes") {
+          builder.eq = () => Promise.resolve({ data: options.nodes ?? [], error: null });
+        }
+        return builder;
+      },
+      rpc: () => Promise.resolve({ error: null }),
+    };
+    return { db, inserts };
+  }
+
+  it("does not restart an already active flow", async () => {
+    const { db, inserts } = makeDb({ activeRun: { id: "run-active", flow_id: "flow-old" } });
+    const result = await startFlowForContact(input, db as never);
+    expect(result).toMatchObject({
+      consumed: true,
+      flow_run_id: "run-active",
+      outcome: "already_active",
+    });
+    expect(inserts).toHaveLength(0);
+  });
+
+  it("refuses a flow outside the contact account", async () => {
+    const { db, inserts } = makeDb({
+      flow: { id: "flow-1", account_id: "account-other", status: "active" },
+    });
+    const result = await startFlowForContact(input, db as never);
+    expect(result).toMatchObject({ consumed: false, outcome: "no_match" });
+    expect(inserts).toHaveLength(0);
+  });
+
+  it("uses the entry override and preserves broadcast source and vars", async () => {
+    const { db, inserts } = makeDb({
+      flow: {
+        id: "flow-1",
+        account_id: "account-1",
+        user_id: "user-1",
+        status: "active",
+        trigger_type: "manual",
+        entry_node_id: "start",
+      },
+      nodes: [{ id: "node-end", flow_id: "flow-1", node_key: "custom_end", node_type: "end", config: {} }],
+    });
+    const result = await startFlowForContact({
+      ...input,
+      entryNodeId: "custom_end",
+      initialVars: { broadcast_id: "broadcast-1", language: "en" },
+    }, db as never);
+    expect(result.consumed).toBe(true);
+    expect(inserts[0]).toMatchObject({
+      flow_id: "flow-1",
+      current_node_key: "custom_end",
+      execution_source: "broadcast_reply",
+      vars: { broadcast_id: "broadcast-1", language: "en" },
+    });
   });
 });

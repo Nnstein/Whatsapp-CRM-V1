@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { decrypt } from '@/lib/whatsapp/encryption'
 import { normalizeStatus } from '@/lib/whatsapp/template-status-normalize'
+import { normalizeTemplateDefinition } from '@/lib/whatsapp/template-definition'
 import type { TemplateButton, TemplateSampleValues } from '@/types'
 
 /**
@@ -23,6 +24,7 @@ const META_API_BASE = `https://graph.facebook.com/${META_API_VERSION}`
 interface MetaButton {
   type: string
   text: string
+  payload?: string
   url?: string
   phone_number?: string
   example?: string[] | string
@@ -77,7 +79,7 @@ function parseButtons(metaButtons: MetaButton[] | undefined): TemplateButton[] {
   for (const b of metaButtons) {
     switch (b.type?.toUpperCase()) {
       case 'QUICK_REPLY':
-        out.push({ type: 'QUICK_REPLY', text: b.text })
+        out.push({ type: 'QUICK_REPLY', text: b.text, payload: b.payload })
         break
       case 'URL':
         out.push({
@@ -150,7 +152,7 @@ export async function POST() {
       )
     }
 
-    let config: any = null
+    let config: { waba_id: string | null; access_token: string } | null = null
     const { data: defaultConfig } = await supabase
       .from('whatsapp_config')
       .select('*')
@@ -234,6 +236,7 @@ export async function POST() {
 
       const parsedButtons = parseButtons(buttons?.buttons)
       const sampleValues = extractSampleValues(body, header)
+      const definition = normalizeTemplateDefinition(t.components ?? [])
 
       const headerFormat = header?.format?.toUpperCase()
       const headerType =
@@ -263,6 +266,15 @@ export async function POST() {
         status: normalizeStatus(t.status),
         meta_template_id: t.id,
         quality_score: normalizeQualityScore(t.quality_score),
+        raw_components: definition.raw_components,
+        parameter_schema: {
+          header: definition.header,
+          footer: definition.footer,
+          body_parameters: definition.body_parameters,
+          buttons: definition.buttons,
+          required_media_type: definition.required_media_type,
+          dynamic_url_requirements: definition.dynamic_url_requirements,
+        },
         updated_at: new Date().toISOString(),
       }
 

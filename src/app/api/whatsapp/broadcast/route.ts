@@ -4,6 +4,9 @@ import { sendTemplateMessage } from '@/lib/whatsapp/meta-api'
 import { decrypt } from '@/lib/whatsapp/encryption'
 import type { SendTimeParams } from '@/lib/whatsapp/template-send-builder'
 import { isMessageTemplate } from '@/lib/whatsapp/template-row-guard'
+import { validateTemplateSendReadiness } from '@/lib/whatsapp/template-definition'
+import { getBroadcastEligibility } from '@/lib/whatsapp/broadcast-eligibility'
+import { persistBroadcastDelivery } from '@/lib/whatsapp/broadcast-core'
 import {
   sanitizePhoneForMeta,
   isValidE164,
@@ -134,8 +137,44 @@ export async function POST(request: Request) {
       )
     }
 
+    const dashboardBroadcastId = typeof body.broadcast_id === 'string'
+      ? body.broadcast_id.trim()
+      : ''
+    const dashboardIdempotencyKey = typeof body.idempotency_key === 'string'
+      ? body.idempotency_key.trim()
+      : ''
+    let dashboardBroadcast: {
+      id: string
+      idempotency_key: string | null
+      template_name: string
+    } | null = null
+    if (dashboardBroadcastId || dashboardIdempotencyKey) {
+      let query = supabase
+        .from('broadcasts')
+        .select('id, idempotency_key, template_name')
+        .eq('account_id', accountId)
+      query = dashboardBroadcastId
+        ? query.eq('id', dashboardBroadcastId)
+        : query.eq('idempotency_key', dashboardIdempotencyKey)
+      const { data, error } = await query.maybeSingle()
+      if (error) {
+        return NextResponse.json({ error: 'Failed to reconcile the broadcast' }, { status: 500 })
+      }
+      if (!data) {
+        return NextResponse.json({ error: 'Broadcast was not found for this account' }, { status: 404 })
+      }
+      if (dashboardBroadcastId && dashboardIdempotencyKey
+        && data.idempotency_key !== dashboardIdempotencyKey) {
+        return NextResponse.json({ error: 'Broadcast idempotency key does not match' }, { status: 409 })
+      }
+      if (data.template_name !== template_name) {
+        return NextResponse.json({ error: 'Broadcast template does not match' }, { status: 400 })
+      }
+      dashboardBroadcast = data
+    }
+
     const targetConfigId = body.whatsapp_config_id || body.phone_number_id
-    let config: any = null
+    let config: { phone_number_id: string; access_token: string } | null = null
     if (targetConfigId) {
       const { data } = await supabase
         .from('whatsapp_config')
@@ -181,25 +220,25 @@ export async function POST(request: Request) {
     // the loop would N+1 against Supabase for every recipient.
     // Guard against a malformed local row crashing every send in
     // the loop with the same opaque TypeError — fail loudly once.
-    let { data: rawTemplateRow } = await supabase
+    const selectedLanguage = template_language || 'en_US'
+    const { data: rawTemplateRow, error: templateError } = await supabase
       .from('message_templates')
       .select('*')
       .eq('account_id', accountId)
       .eq('name', template_name)
-      .eq('language', template_language || 'en_US')
+      .eq('language', selectedLanguage)
       .maybeSingle()
 
-    if (!rawTemplateRow) {
-      const { data: fallback } = await supabase
-        .from('message_templates')
-        .select('*')
-        .eq('account_id', accountId)
-        .eq('name', template_name)
-        .limit(1)
-        .maybeSingle()
-      rawTemplateRow = fallback
+    if (templateError) {
+      return NextResponse.json({ error: 'Failed to load the selected template' }, { status: 500 })
     }
-    if (rawTemplateRow && !isMessageTemplate(rawTemplateRow)) {
+    if (!rawTemplateRow) {
+      return NextResponse.json(
+        { error: `Template ${template_name} (${selectedLanguage}) was not found. Sync it from Meta before broadcasting.` },
+        { status: 400 },
+      )
+    }
+    if (!isMessageTemplate(rawTemplateRow)) {
       return NextResponse.json(
         {
           error:
@@ -227,6 +266,84 @@ export async function POST(request: Request) {
         continue
       }
 
+      const messageParams = {
+        ...(recipient.messageParams ?? {}),
+        body: recipient.messageParams?.body ?? recipient.params ?? [],
+      }
+      try {
+        validateTemplateSendReadiness(templateRow, selectedLanguage, messageParams)
+      } catch (error) {
+        results.push({
+          phone: recipient.phone,
+          status: 'failed',
+          error: error instanceof Error ? error.message : 'Template values are incomplete',
+        })
+        failedCount++
+        continue
+      }
+
+      const { data: contact, error: contactError } = await supabase
+        .from('contacts')
+        .select('id, marketing_opt_in, marketing_opt_out, unsubscribed_at, invalid_number, service_recovery')
+        .eq('account_id', accountId)
+        .eq('phone_normalized', sanitized)
+        .maybeSingle()
+      if (!contact || contactError) {
+        results.push({
+          phone: recipient.phone,
+          status: 'failed',
+          error: 'Recipient is not eligible for this broadcast: contact_not_found',
+        })
+        failedCount++
+        continue
+      }
+      const eligibility = getBroadcastEligibility(contact, {
+        category: templateRow.category,
+        allowServiceRecovery: body.allow_service_recovery === true,
+      })
+      if (!eligibility.eligible) {
+        results.push({
+          phone: recipient.phone,
+          status: 'failed',
+          error: `Recipient is not eligible for this broadcast: ${eligibility.reason}`,
+        })
+        failedCount++
+        continue
+      }
+
+      let dashboardRecipient: {
+        id: string
+        status: string
+        whatsapp_message_id: string | null
+      } | null = null
+      if (dashboardBroadcast) {
+        const { data: recipientRow, error: recipientError } = await supabase
+          .from('broadcast_recipients')
+          .select('id, status, whatsapp_message_id')
+          .eq('broadcast_id', dashboardBroadcast.id)
+          .eq('contact_id', contact.id)
+          .maybeSingle()
+        if (recipientError || !recipientRow) {
+          results.push({
+            phone: recipient.phone,
+            status: 'failed',
+            error: 'Broadcast recipient could not be reconciled',
+          })
+          failedCount++
+          continue
+        }
+        dashboardRecipient = recipientRow
+        if (['sent', 'delivered', 'read'].includes(recipientRow.status)) {
+          results.push({
+            phone: recipient.phone,
+            status: 'sent',
+            whatsapp_message_id: recipientRow.whatsapp_message_id ?? undefined,
+          })
+          sentCount++
+          continue
+        }
+      }
+
       // Retry with phone variants on "not in allowed list" so numbers
       // that differ only in a trunk-prefix 0 still reach recipients.
       const variants = phoneVariants(sanitized)
@@ -240,9 +357,9 @@ export async function POST(request: Request) {
             accessToken,
             to: variant,
             templateName: template_name,
-            language: template_language || 'en_US',
-            template: templateRow ?? undefined,
-            messageParams: recipient.messageParams,
+            language: selectedLanguage,
+            template: templateRow,
+            messageParams,
             params: recipient.params ?? [],
           })
           sentMessageId = result.messageId
@@ -264,6 +381,19 @@ export async function POST(request: Request) {
           lastError = errorMessage;
           // retry with next variant
         }
+      }
+
+      if (dashboardBroadcast && dashboardRecipient) {
+        await persistBroadcastDelivery(supabase, {
+          accountId,
+          broadcastId: dashboardBroadcast.id,
+          recipientRowId: dashboardRecipient.id,
+          contactId: contact.id,
+          templateName: template_name,
+          delivery: sentMessageId
+            ? { status: 'sent', whatsappMessageId: sentMessageId }
+            : { status: 'failed', errorMessage: lastError || 'Unknown error' },
+        })
       }
 
       if (sentMessageId) {

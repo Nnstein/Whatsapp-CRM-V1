@@ -83,7 +83,29 @@ export async function POST(request: Request) {
         to: typeof r?.to === 'string' ? r.to : '',
         params: Array.isArray(r?.params) ? r.params : undefined,
       })),
+      idempotencyKey:
+        request.headers.get('Idempotency-Key') ??
+        (typeof body.idempotency_key === 'string' ? body.idempotency_key : null),
+      headerMediaUrl: typeof body.header_media_url === 'string' ? body.header_media_url : null,
+      headerMediaId: typeof body.header_media_id === 'string' ? body.header_media_id : null,
+      buttonParams:
+        body.button_params && typeof body.button_params === 'object' && !Array.isArray(body.button_params)
+          ? body.button_params as Record<number, string>
+          : undefined,
+      defaultReplyRoute:
+        body.default_reply_route && typeof body.default_reply_route === 'object'
+          ? body.default_reply_route as Record<string, unknown>
+          : null,
+      audienceFilter:
+        body.audience_filter && typeof body.audience_filter === 'object'
+          ? body.audience_filter as Record<string, unknown>
+          : null,
+      allowServiceRecovery: body.allow_service_recovery === true,
     });
+
+    if (plan.duplicate) {
+      return ok({ broadcast_id: plan.broadcastId, status: 'duplicate', duplicate: true }, 200);
+    }
 
     // Fan out after the response is sent. Uses the same service-role
     // client — no request-scoped auth needed for the Meta calls or

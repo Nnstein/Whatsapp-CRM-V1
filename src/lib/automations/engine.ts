@@ -13,10 +13,12 @@ import type {
   WaitStepConfig,
   CreateDealStepConfig,
   AssignConversationStepConfig,
+  StartFlowStepConfig,
 } from '@/types'
 import { supabaseAdmin } from './admin-client'
 import { engineSendText, engineSendTemplate } from './meta-send'
 import { isDeliverableUrl } from '@/lib/webhooks/ssrf'
+import { startFlowForContact } from '@/lib/flows/engine'
 
 // ------------------------------------------------------------
 // Public API
@@ -29,6 +31,8 @@ export interface AutomationContext {
   conversation_id?: string
   /** Arbitrary variables accumulated during execution. */
   vars?: Record<string, unknown>
+  /** Meta inbound ID, preserved for flow-start idempotency and audit. */
+  meta_message_id?: string
   /** The tag id that was added, for tag_added trigger. */
   tag_id?: string
   /** Agent the conversation was assigned to, for conversation_assigned. */
@@ -45,6 +49,8 @@ export interface DispatchInput {
   triggerType: AutomationTriggerType
   contactId?: string | null
   context?: AutomationContext
+  /** Audit-only override for targeted executions such as broadcast replies. */
+  triggerEvent?: string
 }
 
 /**
@@ -55,7 +61,7 @@ export interface DispatchInput {
  * All errors are caught and logged; per-automation failures are
  * recorded into automation_logs with status='failed'.
  */
-export async function runAutomationsForTrigger(input: DispatchInput): Promise<void> {
+export async function runAutomationsForTrigger(input: DispatchInput): Promise<number> {
   try {
     const db = supabaseAdmin()
 
@@ -75,11 +81,11 @@ export async function runAutomationsForTrigger(input: DispatchInput): Promise<vo
         .maybeSingle()
       if (ownErr) {
         console.error('[automations] contact ownership check failed:', ownErr)
-        return
+        return 0
       }
       if (!owned) {
         console.warn('[automations] contact not in account, refusing dispatch', input.contactId)
-        return
+        return 0
       }
     }
 
@@ -92,20 +98,62 @@ export async function runAutomationsForTrigger(input: DispatchInput): Promise<vo
 
     if (error) {
       console.error('[automations] fetch failed:', error)
-      return
+      return 0
     }
-    if (!automations || automations.length === 0) return
+    if (!automations || automations.length === 0) return 0
 
+    let matched = 0
     for (const automation of automations as Automation[]) {
       if (!triggerMatches(automation, input.context)) continue
+      matched++
       try {
         await executeAutomation(automation, input)
       } catch (err) {
         console.error('[automations] execute failed:', automation.id, err)
       }
     }
+    return matched
   } catch (err) {
     console.error('[automations] dispatch failed:', err)
+    return 0
+  }
+}
+
+/** Execute one account-owned active automation selected by a broadcast route. */
+export async function runAutomationById(input: {
+  accountId: string
+  automationId: string
+  contactId: string
+  context?: AutomationContext
+}): Promise<void> {
+  const db = supabaseAdmin()
+  try {
+    const { data: owned, error: ownershipError } = await db
+      .from('contacts')
+      .select('id')
+      .eq('id', input.contactId)
+      .eq('account_id', input.accountId)
+      .maybeSingle()
+    if (ownershipError || !owned) return
+
+    const { data: automation, error } = await db
+      .from('automations')
+      .select('*')
+      .eq('id', input.automationId)
+      .eq('account_id', input.accountId)
+      .eq('is_active', true)
+      .maybeSingle()
+    if (error || !automation) return
+
+    await executeAutomation(automation as Automation, {
+      accountId: input.accountId,
+      triggerType: 'new_message_received',
+      triggerEvent: 'broadcast_reply_received',
+      contactId: input.contactId,
+      context: input.context,
+    })
+  } catch (err) {
+    console.error('[automations] targeted broadcast execution failed:', err)
   }
 }
 
@@ -178,7 +226,7 @@ async function executeAutomation(automation: Automation, input: DispatchInput) {
       // after teammates join the account.
       user_id: automation.user_id,
       contact_id: input.contactId ?? null,
-      trigger_event: input.triggerType,
+      trigger_event: input.triggerEvent ?? input.triggerType,
       steps_executed: [],
       status: 'success',
     })
@@ -198,7 +246,7 @@ async function executeAutomation(automation: Automation, input: DispatchInput) {
     branch: null,
     startPosition: 0,
     logId: log.id,
-    triggerEvent: input.triggerType,
+    triggerEvent: input.triggerEvent ?? input.triggerType,
   })
 
   // Atomic counter update via the SQL function from migration 007.
@@ -548,6 +596,36 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
       })
       if (!res.ok) throw new Error(`webhook returned ${res.status}`)
       return `webhook ${res.status}`
+    }
+
+    case 'start_flow': {
+      const cfg = step.step_config as StartFlowStepConfig
+      if (!args.contactId) throw new Error('start_flow needs a contact')
+      if (!cfg.flow_id) throw new Error('start_flow needs flow_id')
+      const conversationId = await resolveConversationId(args)
+      const result = await startFlowForContact({
+        accountId: args.automation.account_id,
+        userId: args.automation.user_id,
+        contactId: args.contactId,
+        conversationId,
+        flowId: cfg.flow_id,
+        entryNodeId: cfg.entry_node_id,
+        initialVars: args.context.vars ?? {},
+        source: args.triggerEvent === 'broadcast_reply_received'
+          ? 'broadcast_reply'
+          : 'automation',
+        message: {
+          kind: 'text',
+          text: args.context.message_text ?? '',
+          meta_message_id: args.context.meta_message_id ??
+            `automation:${args.logId ?? args.automation.id}:${step.id}`,
+        },
+      })
+      if (!result.consumed) throw new Error('start_flow target is unavailable or inactive')
+      if (result.outcome === 'already_active') {
+        return `flow already active (${result.flow_run_id})`
+      }
+      return `flow ${cfg.flow_id} started (${result.flow_run_id ?? 'unknown run'})`
     }
 
     case 'close_conversation': {

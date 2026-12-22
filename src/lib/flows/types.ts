@@ -275,6 +275,8 @@ export interface FlowRunRow {
   last_prompt_message_id: string | null;
   vars: Record<string, unknown>;
   reprompt_count: number;
+  /** Flow execution audit source. */
+  execution_source?: "inbound" | "broadcast_reply" | "automation" | "manual";
   started_at: string;
   last_advanced_at: string;
   ended_at: string | null;
@@ -341,6 +343,13 @@ export interface DispatchInboundInput {
   message: ParsedInbound;
 }
 
+export interface StartFlowForContactInput extends DispatchInboundInput {
+  flowId: string;
+  entryNodeId?: string;
+  initialVars?: Record<string, unknown>;
+  source: "broadcast_reply" | "automation" | "manual";
+}
+
 export interface DispatchInboundResult {
   /**
    * True iff the runner handled the message — it either advanced an
@@ -350,10 +359,13 @@ export interface DispatchInboundResult {
   consumed: boolean;
   /** For diagnostics / logging — null when not consumed. */
   flow_run_id?: string;
+  /** Primary routing layer selected by the runner. */
+  route?: "active_flow" | "first_inbound_message" | "keyword_automation" | "broadcast_reply";
   /** For diagnostics. */
   outcome?:
     | "advanced"
     | "started"
+    | "already_active"
     | "completed"
     | "handed_off"
     | "fallback_fired"

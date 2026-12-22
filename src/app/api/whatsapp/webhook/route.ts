@@ -4,8 +4,8 @@ import { decrypt, encrypt, isLegacyFormat } from '@/lib/whatsapp/encryption'
 import { normalizePhone } from '@/lib/whatsapp/phone-utils'
 import { findExistingContact, isUniqueViolation } from '@/lib/contacts/dedupe'
 import { verifyMetaWebhookSignature } from '@/lib/whatsapp/webhook-signature'
-import { runAutomationsForTrigger } from '@/lib/automations/engine'
-import { dispatchInboundToFlows } from '@/lib/flows/engine'
+import { runAutomationsForTrigger, runAutomationById } from '@/lib/automations/engine'
+import { dispatchInboundToFlows, startFlowForContact } from '@/lib/flows/engine'
 import { dispatchInboundToAiReply } from '@/lib/ai/auto-reply'
 import { dispatchCartIntent } from '@/lib/ai/cart-intent'
 import { dispatchHandoffIntent } from '@/lib/ai/handoff-intent'
@@ -19,6 +19,19 @@ import {
 import { detectLanguageFromText } from '@/lib/i18n/language-detector'
 import { loadAiConfig } from '@/lib/ai/config'
 import { dispatchWebhookEvent } from '@/lib/webhooks/deliver'
+import { updateAgentHandoffDeliveryStatus } from '@/lib/handoff/agent-notification'
+import { claimInboundMessage } from '@/lib/whatsapp/inbound-receipts'
+import {
+  recordBroadcastReply,
+  resolveBroadcastReply,
+  type BroadcastReplyRecipient,
+} from '@/lib/whatsapp/broadcast-replies'
+import {
+  buildBroadcastFlowVars,
+  selectInboundRoute,
+  type InboundRoute,
+} from '@/lib/whatsapp/inbound-routing'
+import { getEffectiveHandler } from '@/lib/inbox/handling-mode'
 import {
   handleTemplateWebhookChange,
   isTemplateWebhookField,
@@ -424,7 +437,17 @@ async function handleStatusUpdate(status: {
     }
   }
 
-  // 3) Webhook fan-out for messages we store (inbox / API sends).
+  // 3) Mirror delivery/read/failure outcomes for agent handoff templates.
+  if (status.status === 'sent' || status.status === 'delivered'
+    || status.status === 'read' || status.status === 'failed') {
+    await updateAgentHandoffDeliveryStatus(supabaseAdmin(), {
+      whatsappMessageId: status.id,
+      status: status.status,
+      timestamp: tsIso,
+    })
+  }
+
+  // 4) Webhook fan-out for messages we store (inbox / API sends).
   //    Runs last so a slow subscriber can't delay the mirrors above.
   //    Bounded to one row (message_id isn't unique) purely to resolve
   //    the owning account for delivery.
@@ -453,43 +476,47 @@ async function handleStatusUpdate(status: {
   }
 }
 
-/**
- * If an inbound message's sender is on a still-unreplied
- * broadcast_recipients row, flip it to `replied` so the reply count
- * advances on the parent broadcast.
- *
- * Runs on a best-effort basis — failures here must not break the
- * main inbound-message flow, so errors are swallowed with a log.
- */
-async function flagBroadcastReplyIfAny(accountId: string, contactId: string) {
-  try {
-    // Most recent outbound broadcast in this account that hasn't
-    // been replied to yet. Account-scoped so a shared inbox reply
-    // marks the broadcast as replied regardless of which teammate
-    // sent it.
-    const { data: recs, error } = await supabaseAdmin()
-      .from('broadcast_recipients')
-      .select('id, status, broadcast_id, broadcasts!inner(account_id)')
-      .eq('contact_id', contactId)
-      .eq('broadcasts.account_id', accountId)
-      .in('status', ['sent', 'delivered', 'read'])
-      .order('created_at', { ascending: false })
-      .limit(1)
+async function updateInboundRoutingDecision(
+  accountId: string,
+  metaMessageId: string,
+  route: InboundRoute | 'reaction',
+) {
+  const { error } = await supabaseAdmin()
+    .from('whatsapp_inbound_receipts')
+    .update({ routing_decision: route, updated_at: new Date().toISOString() })
+    .eq('account_id', accountId)
+    .eq('meta_message_id', metaMessageId)
+  if (error) console.error('[webhook] failed to record inbound route:', error)
+}
 
-    if (error || !recs || recs.length === 0) return
-
-    const row = recs[0]
-    const { error: updErr } = await supabaseAdmin()
-      .from('broadcast_recipients')
-      .update({ status: 'replied', replied_at: new Date().toISOString() })
-      .eq('id', row.id)
-
-    if (updErr) {
-      console.error('Error marking broadcast recipient replied:', updErr)
-    }
-  } catch (err) {
-    console.error('flagBroadcastReplyIfAny failed:', err)
-  }
+async function persistBroadcastAttribution(input: {
+  accountId: string
+  recipient: BroadcastReplyRecipient
+  conversationId: string
+  message: WhatsAppMessage
+  interactiveReplyId: string | null
+  replyText: string | null
+  route: InboundRoute
+}) {
+  const event = await recordBroadcastReply({
+    db: supabaseAdmin(),
+    accountId: input.accountId,
+    recipient: input.recipient,
+    conversationId: input.conversationId,
+    replyType: input.message.type === 'button' || input.message.type === 'interactive'
+      ? 'quick_reply'
+      : 'text',
+    replyPayload: input.interactiveReplyId,
+    replyText: input.replyText,
+    inboundMessageId: input.message.id,
+    routingDecision: input.route,
+  })
+  await dispatchWebhookEvent(
+    supabaseAdmin(),
+    input.accountId,
+    'broadcast_reply_received',
+    event,
+  )
 }
 
 /**
@@ -581,6 +608,9 @@ async function processMessage(
   accessToken: string,
   whatsappConfigId: string
 ) {
+  const claimed = await claimInboundMessage(supabaseAdmin(), accountId, message.id)
+  if (!claimed) return
+
   const senderPhone = normalizePhone(message.from)
   const contactName = contact.profile.name
 
@@ -620,6 +650,7 @@ async function processMessage(
   // Done before parseMessageContent so the media-URL fetch is skipped.
   if (message.type === 'reaction') {
     await handleReaction(message, conversation.id, contactRecord.id)
+    await updateInboundRoutingDecision(accountId, message.id, 'reaction')
     return
   }
 
@@ -750,95 +781,143 @@ async function processMessage(
     console.error('Error updating conversation:', convError)
   }
 
-  // If this contact was a recent broadcast recipient, flag the reply
-  // so the broadcast's `replied_count` advances (via the aggregate
-  // trigger installed in migration 003).
-  await flagBroadcastReplyIfAny(accountId, contactRecord.id)
+  const inboundText = message.type === 'order' ? '' : (contentText ?? message.text?.body ?? '')
+  const flowMessage = interactiveReplyId
+    ? {
+        kind: 'interactive_reply' as const,
+        reply_id: interactiveReplyId,
+        reply_title: contentText ?? '',
+        meta_message_id: message.id,
+      }
+    : {
+        kind: 'text' as const,
+        text: message.type === 'order' ? '' : inboundText,
+        meta_message_id: message.id,
+      }
 
-  // ============================================================
-  // Flow runner dispatch.
-  //
-  // If the runner consumes the message (it either advanced an active
-  // run or started a new one), we suppress the `new_message_received`
-  // + `keyword_match` automation triggers for this inbound. Customer
-  // is navigating the bot menu, not sending a fresh trigger word
-  // that should fork into automations.
-  //
-  // The relationship-level triggers (`new_contact_created`,
-  // `first_inbound_message`) still fire even when consumed — those
-  // are about WHO is messaging, not what they said.
-  //
-  // Awaited (not fire-and-forget) because we need the `consumed`
-  // result before deciding whether to dispatch automations. The
-  // runner has its own try/catch and never throws. Accounts with
-  // no active flows take the runner's early-exit "no_match" path
-  // basically for free (one indexed SELECT for the active run).
-  // ============================================================
-  const flowResult = await dispatchInboundToFlows({
+  // Only an existing run is continued here. New flow starts wait until
+  // human ownership and mapped broadcast replies have had their priority.
+  const activeFlowResult = await dispatchInboundToFlows({
     accountId,
     userId: configOwnerUserId,
     contactId: contactRecord.id,
     conversationId: conversation.id,
-    message:
-      interactiveReplyId
-        ? {
-            kind: 'interactive_reply',
-            reply_id: interactiveReplyId,
-            reply_title: contentText ?? '',
-            meta_message_id: message.id,
-          }
-        : {
-            kind: 'text',
-            text: message.type === 'order' ? '' : (contentText ?? message.text?.body ?? ''),
-            meta_message_id: message.id,
-          },
+    message: flowMessage,
     isFirstInboundMessage,
-  })
-  const flowConsumed = flowResult.consumed
+  }, { startNew: false })
 
-  // Fire any automations that react to this webhook event. All dispatches
-  // run here (not earlier) so the contact, conversation, and inbound
-  // message all exist before any step — including send_message — runs.
-  // Fire-and-forget: a slow or failing automation must not block the
-  // webhook's 200 OK response to Meta.
-  const inboundText = message.type === 'order' ? '' : (contentText ?? message.text?.body ?? '')
-  const automationTriggers: (
-    | 'new_contact_created'
-    | 'first_inbound_message'
-    | 'new_message_received'
-    | 'keyword_match'
-  )[] = []
-  // Content-level triggers are suppressed when a flow consumed the
-  // message — see the comment block above.
-  if (!flowConsumed) {
-    automationTriggers.push('new_message_received', 'keyword_match')
-  }
-  // new_contact_created fires only when the webhook just auto-created the
-  // contact row. first_inbound_message fires whenever this is the contact's
-  // first-ever customer-sent message — a superset that also catches
-  // manually-imported contacts sending for the first time. We dispatch both
-  // so users can pick whichever semantic they want; an automation that
-  // listens to only one trigger runs only when that trigger matches.
-  if (contactOutcome.wasCreated) automationTriggers.unshift('new_contact_created')
-  if (isFirstInboundMessage) automationTriggers.unshift('first_inbound_message')
-  for (const triggerType of automationTriggers) {
-    runAutomationsForTrigger({
+  let broadcastReply: BroadcastReplyRecipient | null = null
+  try {
+    broadcastReply = await resolveBroadcastReply({
+      db: supabaseAdmin(),
       accountId,
-      triggerType,
       contactId: contactRecord.id,
-      context: {
-        message_text: inboundText,
-        conversation_id: conversation.id,
-      },
-    }).catch((err) => console.error('[automations] dispatch failed:', err))
+      contextMessageId: message.context?.id,
+    })
+  } catch (error) {
+    console.error('[webhook] broadcast reply attribution failed:', error)
   }
 
-  // Cart intent dispatcher. Runs for all plain-text inbound messages
-  // (including those not consumed by a flow). Keyword-based, no LLM key
-  // required. Returns true when it handled the message, in which case
-  // we skip the LLM auto-reply to avoid double-texting the customer.
+  const humanOwned = getEffectiveHandler(conversation) === 'human'
+  const broadcastRoute = broadcastReply?.broadcasts.default_reply_route ?? null
+  let primaryRoute = selectInboundRoute({
+    hasActiveFlow: activeFlowResult.route === 'active_flow',
+    humanOwned,
+    hasBroadcastReply: Boolean(broadcastRoute?.id),
+    isFirstInbound: false,
+    hasKeywordMatch: false,
+  })
+
+  if (primaryRoute === 'broadcast_reply' && broadcastReply && broadcastRoute) {
+    const vars = buildBroadcastFlowVars({
+      broadcastId: broadcastReply.broadcast_id,
+      recipientId: broadcastReply.id,
+      language: contactRecord.language,
+      selectedOffer: broadcastRoute.selected_offer,
+      buttonPayload: interactiveReplyId,
+      replyText: contentText,
+    })
+    if (broadcastRoute.type === 'flow') {
+      await startFlowForContact({
+        accountId,
+        userId: configOwnerUserId,
+        contactId: contactRecord.id,
+        conversationId: conversation.id,
+        flowId: broadcastRoute.id,
+        entryNodeId: broadcastRoute.entry_node_id,
+        initialVars: vars,
+        source: 'broadcast_reply',
+        message: flowMessage,
+      })
+    } else {
+      await runAutomationById({
+        accountId,
+        automationId: broadcastRoute.id,
+        contactId: contactRecord.id,
+        context: {
+          message_text: inboundText,
+          conversation_id: conversation.id,
+          meta_message_id: message.id,
+          vars,
+        },
+      })
+    }
+  }
+
+  // No active/human/broadcast route: first-inbound flows and automations
+  // win over keyword triggers, which win over the general fallback.
+  if (primaryRoute === 'general_fallback') {
+    const triggeredFlowResult = await dispatchInboundToFlows({
+      accountId,
+      userId: configOwnerUserId,
+      contactId: contactRecord.id,
+      conversationId: conversation.id,
+      message: flowMessage,
+      isFirstInboundMessage,
+    })
+    if (triggeredFlowResult.consumed && triggeredFlowResult.route) {
+      primaryRoute = triggeredFlowResult.route
+    }
+  }
+
+  if (primaryRoute === 'general_fallback' && isFirstInboundMessage) {
+    let matched = await runAutomationsForTrigger({
+      accountId,
+      triggerType: 'first_inbound_message',
+      contactId: contactRecord.id,
+      context: { message_text: inboundText, conversation_id: conversation.id },
+    })
+    if (contactOutcome.wasCreated) {
+      matched += await runAutomationsForTrigger({
+        accountId,
+        triggerType: 'new_contact_created',
+        contactId: contactRecord.id,
+        context: { message_text: inboundText, conversation_id: conversation.id },
+      })
+    }
+    if (matched > 0) primaryRoute = 'first_inbound_message'
+  }
+
+  if (primaryRoute === 'general_fallback') {
+    const context = { message_text: inboundText, conversation_id: conversation.id }
+    const messageMatches = await runAutomationsForTrigger({
+      accountId,
+      triggerType: 'new_message_received',
+      contactId: contactRecord.id,
+      context,
+    })
+    const keywordMatches = await runAutomationsForTrigger({
+      accountId,
+      triggerType: 'keyword_match',
+      contactId: contactRecord.id,
+      context,
+    })
+    if (messageMatches + keywordMatches > 0) primaryRoute = 'keyword_automation'
+  }
+
   let cartHandled = false
-  if (!interactiveReplyId && inboundText.trim()) {
+  let handoffHandled = false
+  if (primaryRoute === 'general_fallback' && !interactiveReplyId && inboundText.trim()) {
     cartHandled = await dispatchCartIntent({
       accountId,
       contactId: contactRecord.id,
@@ -848,13 +927,7 @@ async function processMessage(
     })
   }
 
-  // Human-handoff intent. When the customer explicitly asks for a
-  // person ("talk to an agent" / "موظف" / "agent se baat"), switch the
-  // conversation to human handling BEFORE the LLM gets a chance to
-  // reply, confirm to the customer, and notify the team. Skipped when a
-  // flow or the cart bot already consumed the message.
-  let handoffHandled = false
-  if (!flowConsumed && !interactiveReplyId && !cartHandled && inboundText.trim()) {
+  if (primaryRoute === 'general_fallback' && !interactiveReplyId && !cartHandled && inboundText.trim()) {
     handoffHandled = await dispatchHandoffIntent({
       accountId,
       contactId: contactRecord.id,
@@ -864,12 +937,13 @@ async function processMessage(
     })
   }
 
-  // AI auto-reply. Runs only for plain-text inbound the deterministic
-  // flow runner did NOT consume (flows win over the LLM), only when the
-  // cart intent and handoff layers didn't already handle it, and only
-  // when the account has enabled it. `dispatchInboundToAiReply` owns its
-  // eligibility gates + try/catch and never throws.
-  if (!flowConsumed && !interactiveReplyId && !cartHandled && !handoffHandled && inboundText.trim()) {
+  if (
+    primaryRoute === 'general_fallback' &&
+    !interactiveReplyId &&
+    !cartHandled &&
+    !handoffHandled &&
+    inboundText.trim()
+  ) {
     await dispatchInboundToAiReply({
       accountId,
       conversationId: conversation.id,
@@ -877,6 +951,23 @@ async function processMessage(
       configOwnerUserId,
     })
   }
+
+  if (broadcastReply) {
+    try {
+      await persistBroadcastAttribution({
+        accountId,
+        recipient: broadcastReply,
+        conversationId: conversation.id,
+        message,
+        interactiveReplyId,
+        replyText: contentText,
+        route: primaryRoute,
+      })
+    } catch (error) {
+      console.error('[webhook] failed to persist broadcast reply:', error)
+    }
+  }
+  await updateInboundRoutingDecision(accountId, message.id, primaryRoute)
 
   // AI contact enrichment. Runs for every inbound text message (including
   // those consumed by a flow) — extracting contact details is independent

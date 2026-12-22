@@ -11,6 +11,9 @@ const h = vi.hoisted(() => ({
     fromCalls: [] as string[],
     updateCalls: [] as { table: string; filters: [string, string, unknown][] }[],
     upsertCalls: [] as { table: string; payload: unknown }[],
+    automationLogInserts: [] as Record<string, unknown>[],
+    startFlowCalls: [] as Record<string, unknown>[],
+    startFlowResult: { consumed: true, flow_run_id: "run-1", outcome: "started" } as Record<string, unknown>,
   },
 }));
 
@@ -23,7 +26,7 @@ vi.mock("./admin-client", () => {
     payload?: unknown;
     filters: [string, string, unknown][];
   }) {
-    const { table, type } = ops;
+    const { table, type, payload } = ops;
     if (table === "contacts") {
       if (type === "update") {
         state.updateCalls.push({ table, filters: ops.filters });
@@ -45,7 +48,10 @@ vi.mock("./admin-client", () => {
     }
     if (table === "automations") return { data: state.automations, error: null };
     if (table === "automation_logs") {
-      if (type === "insert") return { data: { id: "log1" }, error: null };
+      if (type === "insert") {
+        state.automationLogInserts.push(payload as Record<string, unknown>);
+        return { data: { id: "log1" }, error: null };
+      }
       if (type === "update") return { data: null, error: null };
       return { data: { steps_executed: [], status: "success" }, error: null };
     }
@@ -72,7 +78,12 @@ vi.mock("./admin-client", () => {
       order: () => b,
       limit: () => b,
       single: () => Promise.resolve(resolve(ops)),
-      maybeSingle: () => Promise.resolve(resolve(ops)),
+      maybeSingle: () => {
+        if (table === "automations") {
+          return Promise.resolve({ data: state.automations[0] ?? null, error: null });
+        }
+        return Promise.resolve(resolve(ops));
+      },
       then: (onF: (v: unknown) => unknown, onR?: (e: unknown) => unknown) =>
         Promise.resolve(resolve(ops)).then(onF, onR),
     };
@@ -90,12 +101,19 @@ vi.mock("./admin-client", () => {
   };
 });
 
+vi.mock("@/lib/flows/engine", () => ({
+  startFlowForContact: vi.fn(async (input: Record<string, unknown>) => {
+    h.state.startFlowCalls.push(input);
+    return h.state.startFlowResult;
+  }),
+}));
+
 vi.mock("./meta-send", () => ({
   engineSendText: vi.fn(async () => ({ whatsapp_message_id: "m1" })),
   engineSendTemplate: vi.fn(async () => ({ whatsapp_message_id: "m1" })),
 }));
 
-import { runAutomationsForTrigger } from "./engine";
+import { runAutomationsForTrigger, runAutomationById } from "./engine";
 
 const ACCOUNT = "acct-1";
 
@@ -107,6 +125,9 @@ beforeEach(() => {
   h.state.fromCalls = [];
   h.state.updateCalls = [];
   h.state.upsertCalls = [];
+  h.state.automationLogInserts = [];
+  h.state.startFlowCalls = [];
+  h.state.startFlowResult = { consumed: true, flow_run_id: "run-1", outcome: "started" };
 });
 
 describe("runAutomationsForTrigger — tenant isolation", () => {
@@ -149,13 +170,14 @@ describe("runAutomationsForTrigger — tenant isolation", () => {
     h.state.automations = [automationWithUpdateStep()];
     h.state.steps = [updateStep()];
 
-    await runAutomationsForTrigger({
+    const matched = await runAutomationsForTrigger({
       accountId: ACCOUNT,
       triggerType: "new_message_received",
       contactId: "c1",
       context: {},
     });
 
+    expect(matched).toBe(1);
     expect(h.state.updateCalls).toHaveLength(1);
     const filters = h.state.updateCalls[0].filters;
     expect(filters).toContainEqual(["eq", "id", "c1"]);
@@ -221,6 +243,98 @@ describe("update_contact_field — custom fields", () => {
 
     expect(h.state.upsertCalls).toHaveLength(0);
     expect(h.state.updateCalls).toHaveLength(0);
+  });
+});
+
+describe("runAutomationById — broadcast replies", () => {
+  it("executes only the selected automation and records the reply trigger", async () => {
+    h.state.owned = { id: "c1" };
+    h.state.automations = [automationWithUpdateStep()];
+    h.state.steps = [updateStep()];
+
+    await runAutomationById({
+      accountId: ACCOUNT,
+      automationId: "a1",
+      contactId: "c1",
+      context: { conversation_id: "conversation-1" },
+    });
+
+    expect(h.state.updateCalls).toHaveLength(1);
+    expect(h.state.automationLogInserts[0]).toMatchObject({
+      automation_id: "a1",
+      account_id: ACCOUNT,
+      contact_id: "c1",
+      trigger_event: "broadcast_reply_received",
+    });
+  });
+
+  it("does nothing when the selected automation is unavailable", async () => {
+    h.state.owned = { id: "c1" };
+    h.state.automations = [];
+    await runAutomationById({
+      accountId: ACCOUNT,
+      automationId: "missing",
+      contactId: "c1",
+      context: {},
+    });
+    expect(h.state.updateCalls).toHaveLength(0);
+    expect(h.state.automationLogInserts).toHaveLength(0);
+  });
+});
+
+describe("start_flow action", () => {
+  it("starts the selected flow with broadcast context and entry override", async () => {
+    h.state.owned = { id: "c1" };
+    h.state.automations = [automationWithUpdateStep()];
+    h.state.steps = [{
+      id: "s1",
+      automation_id: "a1",
+      step_type: "start_flow",
+      position: 0,
+      parent_step_id: null,
+      step_config: { flow_id: "flow-1", entry_node_id: "start" },
+    }];
+
+    await runAutomationById({
+      accountId: ACCOUNT,
+      automationId: "a1",
+      contactId: "c1",
+      context: {
+        conversation_id: "conversation-1",
+        message_text: "Ask a beauty advisor",
+        vars: { broadcast_id: "broadcast-1", language: "en" },
+      },
+    });
+
+    expect(h.state.startFlowCalls[0]).toMatchObject({
+      accountId: ACCOUNT,
+      userId: "u1",
+      contactId: "c1",
+      conversationId: "conversation-1",
+      flowId: "flow-1",
+      entryNodeId: "start",
+      source: "broadcast_reply",
+      initialVars: { broadcast_id: "broadcast-1", language: "en" },
+      message: { kind: "text", text: "Ask a beauty advisor" },
+    });
+  });
+
+  it("validates contact and flow configuration before starting", async () => {
+    h.state.automations = [automationWithUpdateStep()];
+    h.state.steps = [{
+      id: "s1",
+      automation_id: "a1",
+      step_type: "start_flow",
+      position: 0,
+      parent_step_id: null,
+      step_config: { flow_id: "flow-1" },
+    }];
+    await runAutomationsForTrigger({
+      accountId: ACCOUNT,
+      triggerType: "new_message_received",
+      context: { conversation_id: "conversation-1" },
+    });
+    expect(h.state.startFlowCalls).toHaveLength(0);
   });
 });
 

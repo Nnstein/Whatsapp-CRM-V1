@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { BrandMark } from "@/components/brand/brand-mark";
 import { BRAND } from "@/lib/brand";
+import { safeLoginReturnPath } from "@/lib/auth/login-return";
 
 // `useSearchParams` opts the component out of static prerendering
 // unless it sits under a Suspense boundary. We split the form into
@@ -30,6 +31,7 @@ function LoginPageInner() {
   // account. After a successful sign-in we send them to the join
   // page to accept rather than to /dashboard.
   const inviteToken = searchParams.get("invite");
+  const returnPath = safeLoginReturnPath(searchParams.get("next"));
   const t = useTranslations("LoginPage");
 
   const [email, setEmail] = useState("");
@@ -59,7 +61,7 @@ function LoginPageInner() {
       if (inviteToken) {
         router.push(`/join/${encodeURIComponent(inviteToken)}`);
       } else {
-        router.push("/dashboard");
+        router.push(returnPath ?? "/dashboard");
       }
     } catch {
       setError(t('errorUnexpected'));

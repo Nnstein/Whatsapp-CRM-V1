@@ -110,4 +110,32 @@ describe("middleware — refreshed auth cookies survive redirects", () => {
     expect(res.headers.get("location")).toBeNull();
     expect(res.cookies.get(ROTATED.name)?.value).toBe(ROTATED.value);
   });
+
+  it("preserves a safe inbox conversation as the post-login destination", async () => {
+    mockUser = null;
+    const res = await middleware(
+      new NextRequest("https://app.test/inbox?c=conversation-1"),
+    );
+    const location = new URL(res.headers.get("location")!);
+    expect(location.pathname).toBe("/login");
+    expect(location.searchParams.get("next")).toBe("/inbox?c=conversation-1");
+  });
+
+  it("returns a signed-in agent to a safe local inbox path", async () => {
+    mockUser = { id: "agent-1" };
+    const res = await middleware(new NextRequest(
+      "https://app.test/login?next=%2Finbox%3Fc%3Dconversation-1",
+    ));
+    expect(res.headers.get("location")).toContain("/inbox?c=conversation-1");
+  });
+
+  it('rejects external post-login return URLs', async () => {
+    mockUser = { id: "agent-1" };
+    const res = await middleware(new NextRequest(
+      "https://app.test/login?next=https%3A%2F%2Fevil.test%2Fphish",
+    ));
+    const location = new URL(res.headers.get("location")!);
+    expect(location.origin).toBe("https://app.test");
+    expect(location.pathname).toBe("/dashboard");
+  });
 });

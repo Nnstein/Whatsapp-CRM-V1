@@ -6,17 +6,21 @@ import { useAuth } from "@/hooks/use-auth";
 import { cn } from "@/lib/utils";
 import type { Contact, Deal, ContactNote, Tag } from "@/types";
 import {
-  Phone,
-  Mail,
-  Copy,
+  AlertTriangle,
+  ArrowDownToLine,
+  BellRing,
   Check,
-  User,
-  Tag as TagIcon,
+  Copy,
+  Database,
   DollarSign,
-  StickyNote,
+  ExternalLink,
+  Globe,
+  Mail,
+  Phone,
   Plus,
   Sparkles,
-  ArrowDownToLine,
+  StickyNote,
+  Tag as TagIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -25,19 +29,45 @@ import { toast } from "sonner";
 
 import { CartPanel } from "./cart-panel";
 import { ImportChatModal } from "@/components/chat-import/import-chat-modal";
+import { buildOffCrmWhatsAppUrl } from "@/lib/broadcasts/composer";
+
+interface HandoffContextInfo {
+  summary: string;
+  status?: string | null;
+  errorMessage?: string | null;
+  createdAt: string;
+  source: "whatsapp" | "crm";
+}
+
+interface CollectedVariableRow {
+  key: string;
+  value: string;
+  source: "flow" | "custom_field";
+}
 
 interface ContactSidebarProps {
   contact: Contact | null;
   conversationId?: string;
+  className?: string;
 }
 
-export function ContactSidebar({ contact, conversationId }: ContactSidebarProps) {
+export function ContactSidebar({
+  contact,
+  conversationId,
+  className,
+}: ContactSidebarProps) {
   const { accountId } = useAuth();
   const [copied, setCopied] = useState(false);
   const [deals, setDeals] = useState<Deal[]>([]);
   const [notes, setNotes] = useState<ContactNote[]>([]);
   const [importChatOpen, setImportChatOpen] = useState(false);
   const [tags, setTags] = useState<(Tag & { contact_tag_id: string })[]>([]);
+  const [collectedVars, setCollectedVars] = useState<CollectedVariableRow[]>(
+    [],
+  );
+  const [handoffInfo, setHandoffInfo] = useState<HandoffContextInfo | null>(
+    null,
+  );
   const [newNote, setNewNote] = useState("");
   const [addingNote, setAddingNote] = useState(false);
 
@@ -46,23 +76,33 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
 
     const supabase = createClient();
 
-    // Fetch deals, notes, and tags in parallel
-    const [dealsRes, notesRes, tagsRes] = await Promise.all([
-      supabase
-        .from("deals")
-        .select("*, stage:pipeline_stages(*)")
-        .eq("contact_id", contact.id)
-        .order("created_at", { ascending: false }),
-      supabase
-        .from("contact_notes")
-        .select("*")
-        .eq("contact_id", contact.id)
-        .order("created_at", { ascending: false }),
-      supabase
-        .from("contact_tags")
-        .select("id, tag_id, tags(*)")
-        .eq("contact_id", contact.id),
-    ]);
+    const [dealsRes, notesRes, tagsRes, customValsRes, flowRunsRes] =
+      await Promise.all([
+        supabase
+          .from("deals")
+          .select("*, stage:pipeline_stages(*)")
+          .eq("contact_id", contact.id)
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("contact_notes")
+          .select("*")
+          .eq("contact_id", contact.id)
+          .order("created_at", { ascending: false }),
+        supabase
+          .from("contact_tags")
+          .select("id, tag_id, tags(*)")
+          .eq("contact_id", contact.id),
+        supabase
+          .from("contact_custom_values")
+          .select("value, custom_field:custom_fields(field_name)")
+          .eq("contact_id", contact.id),
+        supabase
+          .from("flow_runs")
+          .select("vars, status, started_at")
+          .eq("contact_id", contact.id)
+          .order("started_at", { ascending: false })
+          .limit(3),
+      ]);
 
     if (dealsRes.data) setDeals(dealsRes.data);
     if (notesRes.data) setNotes(notesRes.data);
@@ -75,10 +115,95 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
         }));
       setTags(mapped);
     }
-  }, [contact]);
 
-  // Load on contact change. setContactData/setTags run inside async
-  // Supabase callbacks, not synchronously in the effect body.
+    // Merge collected flow variables + contact custom fields
+    const varsList: CollectedVariableRow[] = [];
+    const seenKeys = new Set<string>();
+
+    for (const run of flowRunsRes.data ?? []) {
+      const rawVars = run.vars as Record<string, unknown> | null;
+      if (!rawVars || typeof rawVars !== "object") continue;
+      for (const [k, v] of Object.entries(rawVars)) {
+        if (seenKeys.has(k) || v === null || v === undefined || v === "") {
+          continue;
+        }
+        seenKeys.add(k);
+        varsList.push({
+          key: k,
+          value: typeof v === "string" ? v : JSON.stringify(v),
+          source: "flow",
+        });
+      }
+    }
+
+    for (const cv of (customValsRes.data ?? []) as Array<{
+      value?: string | null;
+      custom_field?: { field_name?: string } | { field_name?: string }[] | null;
+    }>) {
+      const fieldObj = Array.isArray(cv.custom_field)
+        ? cv.custom_field[0]
+        : cv.custom_field;
+      const label = fieldObj?.field_name;
+      if (!label || !cv.value?.trim() || seenKeys.has(label)) continue;
+      seenKeys.add(label);
+      varsList.push({
+        key: label,
+        value: cv.value.trim(),
+        source: "custom_field",
+      });
+    }
+    setCollectedVars(varsList);
+
+    // Fetch latest handoff summary (prefer WhatsApp delivery log, fallback to CRM notification)
+    if (conversationId) {
+      let resolvedHandoff: HandoffContextInfo | null = null;
+
+      const { data: waNotif, error: waErr } = await supabase
+        .from("agent_handoff_notifications")
+        .select("summary_text, status, error_message, created_at")
+        .eq("conversation_id", conversationId)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (!waErr && waNotif) {
+        resolvedHandoff = {
+          summary:
+            (waNotif.summary_text as string | null) ||
+            "Conversation handed off to human agent.",
+          status: (waNotif.status as string | null) ?? null,
+          errorMessage: (waNotif.error_message as string | null) ?? null,
+          createdAt: waNotif.created_at as string,
+          source: "whatsapp",
+        };
+      } else {
+        const { data: crmNotif } = await supabase
+          .from("notifications")
+          .select("title, body, created_at")
+          .eq("conversation_id", conversationId)
+          .eq("type", "conversation_handoff")
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+
+        if (crmNotif) {
+          resolvedHandoff = {
+            summary:
+              (crmNotif.body as string | null) ||
+              (crmNotif.title as string | null) ||
+              "Conversation handed off to human agent.",
+            createdAt: crmNotif.created_at as string,
+            source: "crm",
+          };
+        }
+      }
+
+      setHandoffInfo(resolvedHandoff);
+    } else {
+      setHandoffInfo(null);
+    }
+  }, [contact, conversationId]);
+
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchContactData();
@@ -89,9 +214,6 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
     await navigator.clipboard.writeText(contact.phone);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
-    // Dep is the whole `contact` object (not `contact?.phone`) so the
-    // React Compiler's inference agrees with the manual dep list —
-    // fixes the `preserve-manual-memoization` lint error.
   }, [contact]);
 
   const handleAddNote = useCallback(async () => {
@@ -125,7 +247,12 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
 
   if (!contact) {
     return (
-      <div className="flex h-full w-70 items-center justify-center border-l border-border bg-card">
+      <div
+        className={cn(
+          "flex h-full w-70 items-center justify-center border-l border-border bg-card",
+          className,
+        )}
+      >
         <p className="text-sm text-muted-foreground">Select a conversation</p>
       </div>
     );
@@ -133,15 +260,22 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
 
   const displayName = contact.name || contact.phone;
   const initials = displayName.charAt(0).toUpperCase();
+  const offCrmWhatsAppUrl = buildOffCrmWhatsAppUrl(contact.phone);
 
   return (
-    <div className="flex h-full w-70 flex-col border-l border-border bg-card">
+    <div
+      className={cn(
+        "flex h-full w-70 flex-col border-l border-border bg-card",
+        className,
+      )}
+    >
       <ScrollArea className="flex-1">
         <div className="p-4">
-          {/* Contact Info */}
+          {/* Customer Identity & Contact Details */}
           <div className="flex flex-col items-center text-center">
             <div className="flex h-16 w-16 items-center justify-center rounded-full bg-muted text-lg font-semibold text-foreground">
               {contact.avatar_url ? (
+                // eslint-disable-next-line @next/next/no-img-element
                 <img
                   src={contact.avatar_url}
                   alt={displayName}
@@ -157,22 +291,33 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
             {contact.company && (
               <p className="text-xs text-muted-foreground">{contact.company}</p>
             )}
-            {contact.ai_enriched_at && (
-              <span className="mt-1 inline-flex items-center gap-1 rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-medium text-violet-700 dark:bg-violet-900/30 dark:text-violet-300">
-                <Sparkles className="h-2.5 w-2.5" />
-                AI Enriched
-              </span>
-            )}
+            <div className="mt-1.5 flex flex-wrap items-center justify-center gap-1.5">
+              {contact.language && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium uppercase text-muted-foreground">
+                  <Globe className="h-2.5 w-2.5" />
+                  {contact.language}
+                </span>
+              )}
+              {contact.ai_enriched_at && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-medium text-violet-700 dark:bg-violet-900/30 dark:text-violet-300">
+                  <Sparkles className="h-2.5 w-2.5" />
+                  AI Enriched
+                </span>
+              )}
+            </div>
           </div>
 
-          {/* Phone */}
+          {/* Contact Actions & Off-CRM Fallback */}
           <div className="mt-4 space-y-2">
             <button
+              type="button"
               onClick={handleCopyPhone}
               className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-muted-foreground transition-colors hover:bg-muted"
             >
               <Phone className="h-4 w-4 text-muted-foreground" />
-              <span className="flex-1 text-left">{contact.phone}</span>
+              <span className="flex-1 text-left font-mono text-xs">
+                {contact.phone}
+              </span>
               {copied ? (
                 <Check className="h-3 w-3 text-primary" />
               ) : (
@@ -180,24 +325,84 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
               )}
             </button>
 
+            {contact.email && (
+              <div className="flex items-center gap-2 rounded-lg px-3 py-2 text-xs text-muted-foreground">
+                <Mail className="h-4 w-4 shrink-0 text-muted-foreground" />
+                <span className="truncate">{contact.email}</span>
+              </div>
+            )}
+
+            {/* Personal WhatsApp Fallback — explicitly marked off-CRM */}
+            {offCrmWhatsAppUrl && (
+              <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5">
+                <a
+                  href={offCrmWhatsAppUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-amber-500/20 px-2.5 py-1.5 text-xs font-semibold text-amber-300 transition-colors hover:bg-amber-500/30"
+                >
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                  <span>Open in personal WhatsApp — off-CRM</span>
+                </a>
+                <p className="mt-1.5 text-[10px] leading-snug text-amber-200/80">
+                  Off-CRM fallback: messages sent in personal WhatsApp will not
+                  automatically synchronize with Prima.
+                </p>
+              </div>
+            )}
+
             {/* Import Chat History */}
             <Button
               variant="outline"
               size="sm"
-              className="w-full justify-start gap-2 text-xs text-muted-foreground border-dashed border-border hover:border-primary/40 hover:text-primary hover:bg-primary/5"
+              className="w-full justify-start gap-2 border-dashed border-border text-xs text-muted-foreground hover:border-primary/40 hover:bg-primary/5 hover:text-primary"
               onClick={() => setImportChatOpen(true)}
             >
               <ArrowDownToLine className="h-3.5 w-3.5" />
               Import Chat History
             </Button>
-
-            {contact.email && (
-              <div className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm text-muted-foreground">
-                <Mail className="h-4 w-4 text-muted-foreground" />
-                <span className="truncate">{contact.email}</span>
-              </div>
-            )}
           </div>
+
+          {/* Handoff Summary (when present) */}
+          {handoffInfo && (
+            <>
+              <div className="my-4 border-t border-border" />
+              <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-amber-400">
+                    <BellRing className="h-3.5 w-3.5" />
+                    Handoff Summary
+                  </div>
+                  {handoffInfo.status && (
+                    <span
+                      className={cn(
+                        "rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase",
+                        handoffInfo.status === "failed"
+                          ? "bg-red-500/15 text-red-400"
+                          : "bg-emerald-500/15 text-emerald-400",
+                      )}
+                    >
+                      WA: {handoffInfo.status}
+                    </span>
+                  )}
+                </div>
+                <p className="whitespace-pre-wrap text-xs leading-relaxed text-foreground">
+                  {handoffInfo.summary}
+                </p>
+                {handoffInfo.errorMessage && (
+                  <p className="flex items-start gap-1 rounded bg-red-500/10 p-1.5 text-[11px] text-red-400">
+                    <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                    <span>
+                      WhatsApp alert failed: {handoffInfo.errorMessage}
+                    </span>
+                  </p>
+                )}
+                <p className="text-[10px] text-muted-foreground">
+                  {format(new Date(handoffInfo.createdAt), "MMM d, yyyy HH:mm")}
+                </p>
+              </div>
+            </>
+          )}
 
           {/* Divider */}
           <div className="my-4 border-t border-border" />
@@ -228,10 +433,40 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
             </div>
           </div>
 
+          {/* Collected Variables (Flow vars + Custom Fields) */}
+          <div className="my-4 border-t border-border" />
+          <div>
+            <div className="flex items-center gap-2 px-1 text-xs font-medium uppercase tracking-wider text-muted-foreground">
+              <Database className="h-3 w-3" />
+              Collected Variables
+            </div>
+            <div className="mt-2 space-y-1.5">
+              {collectedVars.length === 0 ? (
+                <p className="px-1 text-xs text-muted-foreground">
+                  No collected variables yet
+                </p>
+              ) : (
+                collectedVars.map((v) => (
+                  <div
+                    key={`${v.source}:${v.key}`}
+                    className="flex items-start justify-between gap-2 rounded-lg bg-muted px-2.5 py-1.5 text-xs"
+                  >
+                    <span className="font-medium text-muted-foreground">
+                      {v.key}
+                    </span>
+                    <span className="max-w-[60%] break-words text-right text-foreground">
+                      {v.value}
+                    </span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
           {/* Divider */}
           <div className="my-4 border-t border-border" />
 
-          {/* WhatsApp Cart */}
+          {/* Product / Order Context (WhatsApp Cart & Native Orders) */}
           <CartPanel contactId={contact.id} conversationId={conversationId} />
 
           {/* Divider */}
@@ -248,10 +483,7 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
                 <p className="px-1 text-xs text-muted-foreground">No deals</p>
               ) : (
                 deals.map((deal) => (
-                  <div
-                    key={deal.id}
-                    className="rounded-lg bg-muted px-3 py-2"
-                  >
+                  <div key={deal.id} className="rounded-lg bg-muted px-3 py-2">
                     <p className="text-sm font-medium text-foreground">
                       {deal.title}
                     </p>
@@ -308,10 +540,7 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
 
               <div className="mt-2 space-y-2">
                 {notes.map((note) => (
-                  <div
-                    key={note.id}
-                    className="rounded-lg bg-muted px-3 py-2"
-                  >
+                  <div key={note.id} className="rounded-lg bg-muted px-3 py-2">
                     <p className="whitespace-pre-wrap text-xs text-muted-foreground">
                       {note.note_text}
                     </p>
@@ -331,10 +560,16 @@ export function ContactSidebar({ contact, conversationId }: ContactSidebarProps)
         <ImportChatModal
           open={importChatOpen}
           onOpenChange={setImportChatOpen}
-          contact={{ id: contact.id, name: contact.name, phone: contact.phone }}
-          onImported={(conversationId, count) => {
+          contact={{
+            id: contact.id,
+            name: contact.name,
+            phone: contact.phone,
+          }}
+          onImported={(_convId, count) => {
             setImportChatOpen(false);
-            toast.success(`${count.toLocaleString()} messages imported successfully!`);
+            toast.success(
+              `${count.toLocaleString()} messages imported successfully!`,
+            );
           }}
         />
       )}

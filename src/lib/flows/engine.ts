@@ -40,6 +40,7 @@ import {
   engineSendText,
 } from "./meta-send";
 import { decideFallback, resolveFallbackPolicy } from "./fallback";
+import { notifyFlowHandoff } from "../handoff/flow-handoff";
 import {
   type CollectInputNodeConfig,
   type ConditionNodeConfig,
@@ -54,6 +55,7 @@ import {
   type SendMediaNodeConfig,
   type SendMessageNodeConfig,
   type SetTagNodeConfig,
+  type StartFlowForContactInput,
   type StartNodeConfig,
   type KeywordTriggerConfig,
 } from "./types";
@@ -107,6 +109,18 @@ export function matchesKeywordTrigger(
     }
   }
   return false;
+}
+
+export function prioritizeEntryFlows<T extends { trigger_type: string }>(
+  flows: T[],
+  isFirstInbound: boolean,
+): T[] {
+  if (!isFirstInbound) return flows
+  return [...flows].sort((left, right) => {
+    const leftPriority = left.trigger_type === "first_inbound_message" ? 0 : 1
+    const rightPriority = right.trigger_type === "first_inbound_message" ? 0 : 1
+    return leftPriority - rightPriority
+  })
 }
 
 /** Nodes that advance to a next_node_key without waiting for input. */
@@ -329,7 +343,7 @@ async function findEntryFlow(
     .order("created_at", { ascending: true });
   if (error || !flows) return null;
 
-  const typed = flows as FlowRow[];
+  const typed = prioritizeEntryFlows(flows as FlowRow[], isFirstInbound);
   for (const flow of typed) {
     if (flow.trigger_type === "keyword") {
       if (matchesKeywordTrigger(
@@ -448,13 +462,16 @@ async function executeHandoff(
       .eq("id", run.conversation_id);
 
     try {
-      await db.rpc("create_handoff_notification", {
-        p_account_id: run.account_id,
-        p_conversation_id: run.conversation_id,
-        p_reason: cfg.note || "Handed off by chat flow",
+      await notifyFlowHandoff({
+        db,
+        accountId: run.account_id,
+        conversationId: run.conversation_id,
+        flowRunId: run.id,
+        assignedAgentId: cfg.assign_to ?? null,
+        note: cfg.note,
       });
     } catch (err) {
-      console.error("[flows] create_handoff_notification failed:", err);
+      console.error("[flows] handoff agent notification failed:", err);
     }
   }
   await logEvent(db, run.id, "handoff", node.node_key, {
@@ -838,6 +855,7 @@ async function advanceCurrentNodeKey(
 
 export async function dispatchInboundToFlows(
   input: DispatchInboundInput & { isFirstInboundMessage: boolean },
+  options: { startNew?: boolean } = {},
 ): Promise<DispatchInboundResult> {
   const db = supabaseAdmin();
   try {
@@ -862,13 +880,17 @@ export async function dispatchInboundToFlows(
           consumed: true,
           flow_run_id: activeRun.id,
           outcome: "duplicate_inbound_ignored",
+          route: "active_flow",
         };
       }
       // One SELECT for the whole flow's nodes — advance loop is now
       // in-memory. See loadAllNodes.
       const nodes = await loadAllNodes(db, activeRun.flow_id);
-      return handleReplyForActiveRun(db, activeRun, input.message, nodes);
+      const result = await handleReplyForActiveRun(db, activeRun, input.message, nodes);
+      return { ...result, route: "active_flow" };
     }
+
+    if (options.startNew === false) return { consumed: false, outcome: "no_match" };
 
     // No active run → look for a flow whose entry trigger matches.
     const flow = await findEntryFlow(
@@ -881,10 +903,54 @@ export async function dispatchInboundToFlows(
       return { consumed: false, outcome: "no_match" };
     }
     const nodes = await loadAllNodes(db, flow.id);
-    return startNewRun(db, flow, input, nodes);
+    const result = await startNewRun(db, flow, input, nodes);
+    return {
+      ...result,
+      route: flow.trigger_type === "first_inbound_message"
+        ? "first_inbound_message"
+        : "keyword_automation",
+    };
   } catch (err) {
     console.error(
       "[flows] dispatchInboundToFlows threw:",
+      err instanceof Error ? err.message : err,
+    );
+    return { consumed: false, outcome: "no_match" };
+  }
+}
+
+/** Start an explicitly selected flow without restarting an active run. */
+export async function startFlowForContact(
+  input: StartFlowForContactInput,
+  db: AdminClient = supabaseAdmin(),
+): Promise<DispatchInboundResult> {
+  try {
+    const activeRun = await loadActiveRunForContact(db, input.accountId, input.contactId);
+    if (activeRun) {
+      return {
+        consumed: true,
+        flow_run_id: activeRun.id,
+        outcome: "already_active",
+      };
+    }
+
+    const flow = await loadFlow(db, input.flowId);
+    if (!flow || flow.account_id !== input.accountId || flow.status !== "active") {
+      return { consumed: false, outcome: "no_match" };
+    }
+    const entryNodeId = input.entryNodeId ?? flow.entry_node_id;
+    if (!entryNodeId) return { consumed: false, outcome: "no_match" };
+
+    const nodes = await loadAllNodes(db, flow.id);
+    if (!nodes.has(entryNodeId)) return { consumed: false, outcome: "no_match" };
+    return startNewRun(db, flow, {
+      ...input,
+      entryNodeId,
+      executionSource: input.source,
+    }, nodes);
+  } catch (err) {
+    console.error(
+      "[flows] startFlowForContact threw:",
       err instanceof Error ? err.message : err,
     );
     return { consumed: false, outcome: "no_match" };
@@ -1048,10 +1114,12 @@ async function handleReplyForActiveRun(
         .eq("id", run.conversation_id);
 
       try {
-        await db.rpc("create_handoff_notification", {
-          p_account_id: run.account_id,
-          p_conversation_id: run.conversation_id,
-          p_reason: "Input validation fallback exhausted",
+        await notifyFlowHandoff({
+          db,
+          accountId: run.account_id,
+          conversationId: run.conversation_id,
+          flowRunId: run.id,
+          note: "Input validation fallback exhausted",
         });
       } catch (err) {
         console.error("[flows] fallback handoff notification failed:", err);
@@ -1071,9 +1139,14 @@ async function handleReplyForActiveRun(
 async function startNewRun(
   db: AdminClient,
   flow: FlowRow,
-  input: DispatchInboundInput,
+  input: DispatchInboundInput & {
+    entryNodeId?: string;
+    initialVars?: Record<string, unknown>;
+    executionSource?: "inbound" | "broadcast_reply" | "automation" | "manual";
+  },
   nodes: Map<string, FlowNodeRow>,
 ): Promise<DispatchInboundResult> {
+  const entryNodeId = input.entryNodeId ?? flow.entry_node_id;
   // INSERT — partial unique index `idx_one_active_run_per_contact`
   // catches concurrent inserts with 23505. We catch and return as
   // consumed:true (the parallel webhook handles it).
@@ -1092,7 +1165,9 @@ async function startNewRun(
       contact_id: input.contactId,
       conversation_id: input.conversationId,
       status: "active",
-      current_node_key: flow.entry_node_id,
+      current_node_key: entryNodeId,
+      vars: input.initialVars ?? {},
+      execution_source: input.executionSource ?? "inbound",
     })
     .select("*")
     .maybeSingle();
@@ -1106,9 +1181,10 @@ async function startNewRun(
     return { consumed: false, outcome: "no_match" };
   }
   const run = inserted as FlowRunRow;
-  await logEvent(db, run.id, "started", flow.entry_node_id, {
+  await logEvent(db, run.id, "started", entryNodeId, {
     flow_id: flow.id,
     trigger_type: flow.trigger_type,
+    execution_source: input.executionSource ?? "inbound",
     meta_message_id: input.message.meta_message_id,
   });
   // Bump the flow's execution counter — used by the builder UI to
@@ -1128,7 +1204,7 @@ async function startNewRun(
   }
 
   // Run the advance loop starting from the entry node.
-  const outcome = await advanceFromNodeKey(db, run, flow.entry_node_id!, nodes);
+  const outcome = await advanceFromNodeKey(db, run, entryNodeId!, nodes);
   return {
     consumed: true,
     flow_run_id: run.id,

@@ -1,4 +1,5 @@
 import {
+  BellRing,
   Coins,
   CreditCard,
   FileText,
@@ -30,6 +31,7 @@ export const SETTINGS_SECTIONS = [
   'security',
   'appearance',
   'whatsapp',
+  'handoff',
   'ai',
   'templates',
   'fields',
@@ -59,6 +61,7 @@ export const SECTION_META: Record<SettingsSection, SectionMeta> = {
   security: { id: 'security', label: 'Login & security', icon: Shield, group: 'account' },
   appearance: { id: 'appearance', label: 'Appearance', icon: Palette, group: 'account' },
   whatsapp: { id: 'whatsapp', label: 'WhatsApp', icon: PlugZap, group: 'workspace' },
+  handoff: { id: 'handoff', label: 'Handoff & alerts', icon: BellRing, group: 'workspace' },
   ai: { id: 'ai', label: 'AI Assistant', icon: Sparkles, group: 'workspace' },
   templates: { id: 'templates', label: 'Templates', icon: FileText, group: 'workspace' },
   fields: { id: 'fields', label: 'Fields & tags', icon: Tags, group: 'workspace' },

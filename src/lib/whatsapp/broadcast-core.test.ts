@@ -33,4 +33,35 @@ describe('createBroadcast validation', () => {
       createBroadcast(db, 'acc', 'user', { templateName: 'promo', recipients })
     ).rejects.toMatchObject({ status: 400 });
   });
+
+  it('returns an existing broadcast for a repeated idempotency key', async () => {
+    const maybeSingle = async () => ({
+      data: {
+        id: 'broadcast-existing',
+        whatsapp_config_id: 'config-1',
+        template_name: 'promo',
+        template_language: 'en_US',
+      },
+      error: null,
+    })
+    const eq = () => ({ eq, maybeSingle })
+    const idempotencyDb = {
+      from: (table: string) => {
+        if (table !== 'broadcasts') throw new Error(`Unexpected table ${table}`)
+        return { select: () => ({ eq }) }
+      },
+    } as unknown as SupabaseClient
+
+    const result = await createBroadcast(idempotencyDb, 'acc', 'user', {
+      templateName: 'promo',
+      recipients: [{ to: '+14155550123' }],
+      idempotencyKey: 'submission-123',
+    })
+
+    expect(result).toMatchObject({
+      broadcastId: 'broadcast-existing',
+      duplicate: true,
+      planned: [],
+    })
+  })
 });

@@ -5,85 +5,86 @@ import { useRouter } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { useAuth } from '@/hooks/use-auth';
 import { toast } from 'sonner';
-import { MessageTemplate } from '@/types';
+import type { MessageTemplate } from '@/types';
 import { Step1ChooseTemplate } from '@/components/broadcasts/step1-choose-template';
-import { Step2SelectAudience } from '@/components/broadcasts/step2-select-audience';
-import { Step3Personalize } from '@/components/broadcasts/step3-personalize';
-import { Step4ScheduleSend } from '@/components/broadcasts/step4-schedule-send';
-import { useBroadcastSending } from '@/hooks/use-broadcast-sending';
+import { Step2Content } from '@/components/broadcasts/step2-content';
+import { Step3AudienceRouting } from '@/components/broadcasts/step3-audience-routing';
+import { Step4PreviewConfirm } from '@/components/broadcasts/step4-preview-confirm';
+import { useBroadcastComposerSend } from '@/hooks/use-broadcast-composer-send';
+import type {
+  BroadcastComposerState,
+  ConsentSuppressionSummary,
+} from '@/lib/broadcasts/composer';
 import { Check } from 'lucide-react';
 
-const steps = [
+const STEPS = [
   { label: 'Template', key: 'template' },
-  { label: 'Audience', key: 'audience' },
-  { label: 'Personalize', key: 'personalize' },
-  { label: 'Send', key: 'send' },
+  { label: 'Content', key: 'content' },
+  { label: 'Audience & Routing', key: 'audience' },
+  { label: 'Preview & Confirm', key: 'confirm' },
 ] as const;
 
 export default function NewBroadcastPage() {
   const router = useRouter();
   const { accountId } = useAuth();
-  const { createAndSendBroadcast, isProcessing, progress } = useBroadcastSending();
+  const { submitBroadcast, isProcessing, progress } = useBroadcastComposerSend();
 
   const [currentStep, setCurrentStep] = useState(0);
-  const [template, setTemplate] = useState<MessageTemplate | null>(null);
-  const [audience, setAudience] = useState<{
-    type: 'all' | 'tags' | 'custom_field' | 'csv';
-    tagIds?: string[];
-    customField?: {
-      fieldId: string;
-      operator: 'is' | 'is_not' | 'contains';
-      value: string;
-    };
-    csvContacts?: { phone: string; name?: string }[];
-    excludeTagIds?: string[];
-  }>({ type: 'all' });
-  const [variables, setVariables] = useState<
-    Record<string, { type: 'static' | 'field' | 'custom_field'; value: string }>
-  >({});
-  const [headerMediaUrl, setHeaderMediaUrl] = useState('');
-  const [name, setName] = useState('');
-  const [whatsappConfigId, setWhatsappConfigId] = useState('');
+  const [consentSummary, setConsentSummary] =
+    useState<ConsentSuppressionSummary | null>(null);
+
+  const [state, setState] = useState<BroadcastComposerState>({
+    name: '',
+    template: null,
+    languageFilter: 'all',
+    headerMediaUrl: '',
+    headerText: '',
+    variables: {},
+    discountCode: '',
+    buttonParams: {},
+    audience: { type: 'all', allowServiceRecovery: false },
+    replyRouting: {
+      defaultAction: { type: 'keyword_routing' },
+      buttonRoutes: [],
+    },
+    whatsappConfigId: '',
+  });
+
+  function handleSelectTemplate(nextTemplate: MessageTemplate) {
+    setState((prev) => {
+      const switched = prev.template?.id !== nextTemplate.id;
+      return {
+        ...prev,
+        template: nextTemplate,
+        ...(switched
+          ? {
+              headerMediaUrl: nextTemplate.header_media_url ?? '',
+              headerText: '',
+              variables: {},
+              buttonParams: {},
+              replyRouting: {
+                defaultAction: prev.replyRouting.defaultAction,
+                buttonRoutes: [],
+              },
+            }
+          : {}),
+      };
+    });
+  }
 
   async function handleSend() {
-    if (!template) return;
-
     try {
-      const broadcastId = await createAndSendBroadcast({
-        name,
-        template,
-        audience: {
-          type: audience.type,
-          tagIds: audience.tagIds,
-          customField: audience.customField,
-          csvContacts: audience.csvContacts,
-          excludeTagIds: audience.excludeTagIds,
-        },
-        variables,
-        headerMediaUrl,
-        whatsappConfigId: whatsappConfigId || undefined,
-      });
+      const broadcastId = await submitBroadcast(state);
       router.push(`/broadcasts/${broadcastId}`);
     } catch (err) {
-      // Previously swallowed with console.error — the wizard would
-      // just no-op, leaving the user confused. Surface the reason.
       const message = err instanceof Error ? err.message : 'Broadcast failed';
       console.error('Broadcast failed:', err);
       toast.error(message);
     }
   }
 
-  /**
-   * Writes a draft broadcast row — no recipients, no sending. The user
-   * can revisit it via the list page to finish the flow later. We
-   * don't persist the in-progress audience/variable config here
-   * because the current schema doesn't carry it past `audience_filter`
-   * and `template_variables`; those are enough for the user to
-   * recognize the draft but not to exactly round-trip into the wizard.
-   * A full resume-draft UX is a future polish.
-   */
   async function handleSaveDraft() {
-    if (!template || !name.trim()) {
+    if (!state.template || !state.name.trim()) {
       toast.error('Give the broadcast a name before saving a draft.');
       return;
     }
@@ -104,16 +105,29 @@ export default function NewBroadcastPage() {
     const { error } = await supabase.from('broadcasts').insert({
       user_id: user.id,
       account_id: accountId,
-      name: name.trim(),
-      template_name: template.name,
-      template_language: template.language ?? 'en_US',
-      template_variables: variables,
+      whatsapp_config_id: state.whatsappConfigId || undefined,
+      name: state.name.trim(),
+      template_name: state.template.name,
+      template_language: state.template.language ?? 'en_US',
+      template_variables: {
+        variables: state.variables,
+        headerMediaUrl: state.headerMediaUrl.trim() || undefined,
+        headerText: state.headerText.trim() || undefined,
+        discountCode: state.discountCode.trim() || undefined,
+        buttonParams: state.buttonParams,
+        replyRouting: state.replyRouting,
+      },
       audience_filter: {
-        type: audience.type,
-        tagIds: audience.tagIds,
+        type: state.audience.type,
+        tagIds: state.audience.tagIds,
+        customField: state.audience.customField,
+        excludeTagIds: state.audience.excludeTagIds,
+        allowServiceRecovery: Boolean(state.audience.allowServiceRecovery),
+        consentSummary,
+        replyRouting: state.replyRouting,
       },
       status: 'draft',
-      total_recipients: 0,
+      total_recipients: consentSummary?.eligibleCount ?? 0,
       sent_count: 0,
       delivered_count: 0,
       read_count: 0,
@@ -130,24 +144,31 @@ export default function NewBroadcastPage() {
   }
 
   return (
-    <div className="mx-auto max-w-3xl space-y-8">
-      {/* Header */}
+    <div className="mx-auto max-w-5xl space-y-8">
       <div>
         <h1 className="text-2xl font-bold text-foreground">New Broadcast</h1>
         <p className="mt-1 text-sm text-muted-foreground">
-          Create and send a broadcast message to your contacts.
+          Compose a consent-safe WhatsApp template broadcast with dynamic
+          content and reply routing.
         </p>
       </div>
 
-      {/* Step Indicator */}
+      {/* 4-Step Indicator */}
       <div className="flex items-center justify-between">
-        {steps.map((step, index) => {
+        {STEPS.map((step, index) => {
           const isActive = index === currentStep;
           const isCompleted = index < currentStep;
 
           return (
             <div key={step.key} className="flex flex-1 items-center">
-              <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={index > currentStep}
+                onClick={() => {
+                  if (index < currentStep) setCurrentStep(index);
+                }}
+                className="flex items-center gap-2 disabled:cursor-default"
+              >
                 <div
                   className={`flex h-8 w-8 items-center justify-center rounded-full text-xs font-medium transition-all ${
                     isCompleted
@@ -161,13 +182,17 @@ export default function NewBroadcastPage() {
                 </div>
                 <span
                   className={`hidden text-sm font-medium sm:block ${
-                    isActive ? 'text-foreground' : isCompleted ? 'text-primary' : 'text-muted-foreground'
+                    isActive
+                      ? 'text-foreground'
+                      : isCompleted
+                        ? 'text-primary'
+                        : 'text-muted-foreground'
                   }`}
                 >
                   {step.label}
                 </span>
-              </div>
-              {index < steps.length - 1 && (
+              </button>
+              {index < STEPS.length - 1 && (
                 <div
                   className={`mx-3 h-px flex-1 ${
                     index < currentStep ? 'bg-primary' : 'bg-muted'
@@ -180,7 +205,7 @@ export default function NewBroadcastPage() {
       </div>
 
       {/* Step Content */}
-      <div className="relative min-h-[400px]">
+      <div className="relative min-h-[420px]">
         <div
           className="transition-all duration-300 ease-in-out"
           style={{
@@ -190,39 +215,71 @@ export default function NewBroadcastPage() {
         >
           {currentStep === 0 && (
             <Step1ChooseTemplate
-              selectedTemplate={template}
-              onSelect={setTemplate}
+              selectedTemplate={state.template}
+              languageFilter={state.languageFilter}
+              onLanguageFilterChange={(lang) =>
+                setState((prev) => ({ ...prev, languageFilter: lang }))
+              }
+              onSelect={handleSelectTemplate}
               onNext={() => setCurrentStep(1)}
               onBack={() => router.push('/broadcasts')}
             />
           )}
-          {currentStep === 1 && (
-            <Step2SelectAudience
-              audience={audience}
-              onUpdate={setAudience}
+
+          {currentStep === 1 && state.template && (
+            <Step2Content
+              template={state.template}
+              headerMediaUrl={state.headerMediaUrl}
+              onHeaderMediaUrlChange={(url) =>
+                setState((prev) => ({ ...prev, headerMediaUrl: url }))
+              }
+              headerText={state.headerText}
+              onHeaderTextChange={(text) =>
+                setState((prev) => ({ ...prev, headerText: text }))
+              }
+              variables={state.variables}
+              onVariablesChange={(variables) =>
+                setState((prev) => ({ ...prev, variables }))
+              }
+              discountCode={state.discountCode}
+              onDiscountCodeChange={(discountCode) =>
+                setState((prev) => ({ ...prev, discountCode }))
+              }
+              buttonParams={state.buttonParams}
+              onButtonParamsChange={(buttonParams) =>
+                setState((prev) => ({ ...prev, buttonParams }))
+              }
               onNext={() => setCurrentStep(2)}
               onBack={() => setCurrentStep(0)}
             />
           )}
-          {currentStep === 2 && template && (
-            <Step3Personalize
-              template={template}
-              variables={variables}
-              onUpdate={setVariables}
-              headerMediaUrl={headerMediaUrl}
-              onHeaderMediaUrlChange={setHeaderMediaUrl}
+
+          {currentStep === 2 && state.template && (
+            <Step3AudienceRouting
+              template={state.template}
+              audience={state.audience}
+              onAudienceChange={(audience) =>
+                setState((prev) => ({ ...prev, audience }))
+              }
+              replyRouting={state.replyRouting}
+              onReplyRoutingChange={(replyRouting) =>
+                setState((prev) => ({ ...prev, replyRouting }))
+              }
+              onSummaryChange={setConsentSummary}
               onNext={() => setCurrentStep(3)}
               onBack={() => setCurrentStep(1)}
             />
           )}
-          {currentStep === 3 && template && (
-            <Step4ScheduleSend
-              name={name}
-              onNameChange={setName}
-              template={template}
-              audience={audience}
-              whatsappConfigId={whatsappConfigId}
-              onWhatsappConfigIdChange={setWhatsappConfigId}
+
+          {currentStep === 3 && state.template && (
+            <Step4PreviewConfirm
+              state={state}
+              onNameChange={(name) => setState((prev) => ({ ...prev, name }))}
+              onWhatsappConfigIdChange={(whatsappConfigId) =>
+                setState((prev) => ({ ...prev, whatsappConfigId }))
+              }
+              consentSummary={consentSummary}
+              onJumpToStep={(step) => setCurrentStep(step)}
               onSend={handleSend}
               onSaveDraft={handleSaveDraft}
               onBack={() => setCurrentStep(2)}

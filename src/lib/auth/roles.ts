@@ -112,7 +112,7 @@ export function canTransferOwnership(role: AccountRole): boolean {
  * Check if a role can access a specific settings section.
  * - 'overview', 'profile', 'security', 'appearance': all roles (owner, admin, agent, viewer)
  * - 'fields' & 'members': owner, admin, agent (and viewer)
- * - 'whatsapp', 'ai', 'templates', 'deals', 'api': admin & owner only
+ * - 'whatsapp', 'handoff', 'ai', 'templates', 'deals', 'api', 'stores', 'catalog', 'payments': admin & owner only
  */
 export function canAccessSettingsSection(
   role: AccountRole,
@@ -127,6 +127,7 @@ export function canAccessSettingsSection(
     case 'members':
       return true;
     case 'whatsapp':
+    case 'handoff':
     case 'ai':
     case 'templates':
     case 'deals':

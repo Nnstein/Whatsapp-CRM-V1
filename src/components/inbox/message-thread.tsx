@@ -28,6 +28,10 @@ import {
   PanelRightClose,
   Bot,
   UserRound,
+  Info,
+  BellRing,
+  ExternalLink,
+  AlertTriangle,
 } from "lucide-react";
 import { format, isToday, isYesterday } from "date-fns";
 import { renderTemplateBody } from "@/lib/whatsapp/template-validators";
@@ -52,6 +56,7 @@ import { TemplatePicker } from "./template-picker";
 import { ProductPickerModal } from "./product-picker-modal";
 import { buildReplyPreview } from "./reply-quote";
 import { getEffectiveHandler } from "@/lib/inbox/handling-mode";
+import { buildOffCrmWhatsAppUrl } from "@/lib/broadcasts/composer";
 import { toast } from "sonner";
 
 interface ReplyDraft {
@@ -110,6 +115,8 @@ interface MessageThreadProps {
    */
   contactPanelOpen?: boolean;
   onToggleContactPanel?: () => void;
+  /** Mobile-only trigger to open the customer/handoff context drawer. */
+  onOpenMobileContext?: () => void;
 }
 
 function formatDateSeparator(dateStr: string): string {
@@ -169,6 +176,7 @@ export function MessageThread({
   onRefresh,
   contactPanelOpen,
   onToggleContactPanel,
+  onOpenMobileContext,
 }: MessageThreadProps) {
   const { user } = useAuth();
   const { getPresence, getRow, now } = usePresence();
@@ -201,6 +209,65 @@ export function MessageThread({
     }, 700);
   }, [isRefreshing, onRefresh]);
   const [replyTo, setReplyTo] = useState<ReplyDraft | null>(null);
+  const [handoffBanner, setHandoffBanner] = useState<{
+    summary: string;
+    waStatus?: string | null;
+    waError?: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!conversation?.id) {
+      setHandoffBanner(null);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const supabase = createClient();
+      const { data: waRow, error: waErr } = await supabase
+        .from("agent_handoff_notifications")
+        .select("summary_text, status, error_message")
+        .eq("conversation_id", conversation.id)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (cancelled) return;
+      if (!waErr && waRow) {
+        setHandoffBanner({
+          summary:
+            (waRow.summary_text as string | null) ||
+            "Conversation handed off to a human agent.",
+          waStatus: (waRow.status as string | null) ?? null,
+          waError: (waRow.error_message as string | null) ?? null,
+        });
+        return;
+      }
+
+      const { data: crmRow } = await supabase
+        .from("notifications")
+        .select("title, body")
+        .eq("conversation_id", conversation.id)
+        .eq("type", "conversation_handoff")
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (cancelled) return;
+      if (crmRow) {
+        setHandoffBanner({
+          summary:
+            (crmRow.body as string | null) ||
+            (crmRow.title as string | null) ||
+            "Conversation handed off to a human agent.",
+        });
+      } else {
+        setHandoffBanner(null);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [conversation?.id, resyncToken]);
 
   // Profiles are bounded by RLS to rows the current user is allowed to
   // see — today that's just the current user, but the dropdown keeps the
@@ -1006,6 +1073,22 @@ export function MessageThread({
               smaller laptops; this lets agents reclaim it when they just
               want to read and reply. Hidden on mobile, where the sidebar
               never renders as a permanent panel anyway. Issue #258. */}
+          {/* Mobile context drawer button — gives phones instant access to
+              customer details, handoff summary, tags, collected vars, order
+              context, and the off-CRM personal WhatsApp fallback. */}
+          {onOpenMobileContext && (
+            <button
+              type="button"
+              onClick={onOpenMobileContext}
+              aria-label="Open customer and handoff details"
+              title="Details"
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-border px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground lg:hidden"
+            >
+              <Info className="h-3.5 w-3.5 text-primary" />
+              <span>Details</span>
+            </button>
+          )}
+
           {onToggleContactPanel && (
             <button
               type="button"
@@ -1173,6 +1256,57 @@ export function MessageThread({
           </DropdownMenu>
         </div>
       </div>
+
+      {/* Compact Handoff Summary Strip — visible on mobile & desktop when handed off */}
+      {handoffBanner && (
+        <div className="border-b border-amber-500/25 bg-amber-500/10 px-3 py-2 sm:px-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold text-amber-400">
+                <BellRing className="h-3.5 w-3.5 shrink-0" />
+                <span>Handoff Summary</span>
+                {handoffBanner.waStatus === "failed" && (
+                  <span className="inline-flex items-center gap-1 rounded bg-red-500/20 px-1.5 py-0.5 text-[10px] text-red-300">
+                    <AlertTriangle className="h-2.5 w-2.5" />
+                    WhatsApp alert failed
+                  </span>
+                )}
+              </div>
+              <p className="line-clamp-2 text-xs text-foreground">
+                {handoffBanner.summary}
+              </p>
+              {handoffBanner.waError && (
+                <p className="text-[11px] text-red-300">
+                  Notification error: {handoffBanner.waError}
+                </p>
+              )}
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {onOpenMobileContext && (
+                <button
+                  type="button"
+                  onClick={onOpenMobileContext}
+                  className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25 lg:hidden"
+                >
+                  Full context
+                </button>
+              )}
+              {buildOffCrmWhatsAppUrl(contact.phone) && (
+                <a
+                  href={buildOffCrmWhatsAppUrl(contact.phone)!}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="Messages sent in personal WhatsApp will not automatically synchronize with Prima."
+                  className="inline-flex items-center gap-1 rounded-md border border-border bg-card/80 px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  <span>Open in personal WhatsApp — off-CRM</span>
+                </a>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Messages Area */}
       <ScrollArea ref={scrollRef} className="min-h-0 flex-1 px-4 py-4">

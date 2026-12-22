@@ -13,8 +13,14 @@ import { ConversationList } from "@/components/inbox/conversation-list";
 import { MessageThread } from "@/components/inbox/message-thread";
 import { ContactSidebar } from "@/components/inbox/contact-sidebar";
 import { toast } from "sonner";
-import { WifiOff } from "lucide-react";
+import { AlertTriangle, WifiOff, X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import {
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet";
 
 // Remembers the agent's show/hide choice for the desktop contact panel
 // across reloads and sessions (device-scoped, like the theme prefs).
@@ -56,6 +62,8 @@ export default function InboxPage() {
    * below reconciles to the stored value right after mount instead.
    */
   const [contactPanelOpen, setContactPanelOpen] = useState(true);
+  const [mobileContextOpen, setMobileContextOpen] = useState(false);
+  const [deepLinkError, setDeepLinkError] = useState<string | null>(null);
   useEffect(() => {
     try {
       const stored = localStorage.getItem(CONTACT_PANEL_STORAGE_KEY);
@@ -158,6 +166,49 @@ export default function InboxPage() {
       hydratingConvIdsRef.current.delete(convId);
     }
   }, []);
+
+  // Direct deep-link resolution for /inbox?c=<uuid> (e.g. from mobile
+  // WhatsApp handoff alert "Open conversation"). Fetches directly under
+  // RLS so valid conversations open even if not on page 1 of the list,
+  // while unauthorized/guessed UUIDs fail closed cleanly.
+  useEffect(() => {
+    if (!deepLinkConvId) {
+      setDeepLinkError(null);
+      return;
+    }
+    if (activeConversation?.id === deepLinkConvId) {
+      setDeepLinkError(null);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const supabase = createClient();
+      const { data, error } = await supabase
+        .from("conversations")
+        .select(CONVERSATION_SELECT)
+        .eq("id", deepLinkConvId)
+        .maybeSingle();
+      if (cancelled) return;
+      if (error || !data) {
+        setDeepLinkError(
+          "Conversation not found or you do not have permission to view it."
+        );
+        return;
+      }
+      const fetched = normalizeConversation(data);
+      autoSelectedForDeepLinkRef.current = fetched.id;
+      setDeepLinkError(null);
+      setConversations((prev) =>
+        prev.some((c) => c.id === fetched.id) ? prev : [fetched, ...prev]
+      );
+      setActiveConversation(fetched);
+      setActiveContact(fetched.contact ?? null);
+      setMessages([]);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [deepLinkConvId, activeConversation?.id]);
 
   // Check WhatsApp connection status on mount
   useEffect(() => {
@@ -578,6 +629,26 @@ export default function InboxPage() {
         </div>
       )}
 
+      {deepLinkError && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-red-500/30 bg-red-500/10 px-4 py-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-red-400" />
+            <p className="text-xs text-red-300">{deepLinkError}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setDeepLinkError(null);
+              router.replace("/inbox", { scroll: false });
+            }}
+            aria-label="Dismiss error"
+            className="rounded p-1 text-red-300 hover:bg-red-500/20"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-1 overflow-hidden">
         {/* Left panel: Conversation list.
             Hidden on mobile when a conversation is selected so the
@@ -628,6 +699,7 @@ export default function InboxPage() {
             onRefresh={handleManualRefresh}
             contactPanelOpen={contactPanelOpen}
             onToggleContactPanel={handleToggleContactPanel}
+            onOpenMobileContext={() => setMobileContextOpen(true)}
           />
         </div>
 
@@ -644,6 +716,26 @@ export default function InboxPage() {
           </div>
         )}
       </div>
+
+      {/* Mobile conversation details drawer — exposes customer details,
+          handoff summary, tags, collected variables, product/order context,
+          and the off-CRM personal WhatsApp fallback on phones (<lg). */}
+      <Sheet open={mobileContextOpen} onOpenChange={setMobileContextOpen}>
+        <SheetContent side="right" className="w-full max-w-sm p-0 lg:hidden">
+          <SheetHeader className="border-b border-border px-4 py-3">
+            <SheetTitle className="text-sm font-semibold">
+              Customer &amp; Handoff Details
+            </SheetTitle>
+          </SheetHeader>
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <ContactSidebar
+              contact={activeContact}
+              conversationId={activeConversation?.id}
+              className="w-full border-l-0"
+            />
+          </div>
+        </SheetContent>
+      </Sheet>
     </div>
   );
 }

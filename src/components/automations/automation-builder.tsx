@@ -98,6 +98,7 @@ const STEP_META: Record<AutomationStepType, StepMeta> = {
   wait: { label: "Wait", icon: Hourglass, border: "border-l-border" },
   condition: { label: "Condition (If/Else)", icon: GitBranch, border: "border-l-amber-500" },
   send_webhook: { label: "Send Webhook", icon: Webhook, border: "border-l-primary" },
+  start_flow: { label: "Start Flow", icon: Zap, border: "border-l-primary" },
   close_conversation: { label: "Close Conversation", icon: CircleSlash, border: "border-l-primary" },
 }
 
@@ -159,6 +160,8 @@ function blankConfig(type: AutomationStepType): Record<string, unknown> {
       return { subject: "tag_presence", operand: "", value: "" }
     case "send_webhook":
       return { url: "", headers: {}, body_template: "" }
+    case "start_flow":
+      return { flow_id: "", entry_node_id: "start" }
     case "close_conversation":
       return {}
     default:
@@ -1357,6 +1360,25 @@ function StepEditor({
           </FieldBlock>
         </>
       )
+    case "start_flow":
+      return (
+        <>
+          <FieldBlock label="Flow ID">
+            <Input
+              value={(cfg.flow_id as string) ?? ""}
+              onChange={(e) => set({ flow_id: e.target.value })}
+              className="bg-muted text-foreground"
+            />
+          </FieldBlock>
+          <FieldBlock label="Entry node (optional)">
+            <Input
+              value={(cfg.entry_node_id as string) ?? ""}
+              onChange={(e) => set({ entry_node_id: e.target.value || undefined })}
+              className="bg-muted text-foreground"
+            />
+          </FieldBlock>
+        </>
+      )
     case "close_conversation":
       return (
         <p className="text-xs text-muted-foreground">
@@ -1395,6 +1417,8 @@ function previewFor(step: BuilderStep): string {
       return `when ${step.step_config.subject ?? "?"}`
     case "send_webhook":
       return (step.step_config.url as string) || "no url"
+    case "start_flow":
+      return (step.step_config.flow_id as string) || "no flow selected"
     default:
       return ""
   }

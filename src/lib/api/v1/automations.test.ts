@@ -182,6 +182,26 @@ describe('v1 draft automations service', () => {
     expect(incomplete.validation_issues.length).toBeGreaterThan(0);
   });
 
+  it('accepts start_flow only with a target flow', async () => {
+    const valid = await createDraftAutomation(makeDb(), 'acct-1', 'user-1', {
+      name: 'Start Concierge',
+      trigger_type: 'first_inbound_message',
+      steps: [{
+        step_type: 'start_flow',
+        step_config: { flow_id: 'flow-1', entry_node_id: 'start' },
+      }],
+    });
+    expect(valid.ready_to_activate).toBe(true)
+
+    const invalid = await createDraftAutomation(makeDb(), 'acct-1', 'user-1', {
+      name: 'Missing Flow',
+      trigger_type: 'first_inbound_message',
+      steps: [{ step_type: 'start_flow', step_config: {} }],
+    });
+    expect(invalid.ready_to_activate).toBe(false)
+    expect(invalid.validation_issues.some((issue) => issue.path.endsWith('flow_id'))).toBe(true)
+  });
+
   it('clones a built-in automation template as an inactive draft', async () => {
     const created = await createDraftAutomation(makeDb(), 'acct-1', 'user-1', {
       template: 'welcome_message',

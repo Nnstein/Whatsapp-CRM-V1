@@ -112,6 +112,15 @@ export interface Contact {
   company?: string;
   avatar_url?: string;
   language?: string | null;
+  marketing_opt_in?: boolean;
+  marketing_opt_out?: boolean;
+  unsubscribed_at?: string | null;
+  invalid_number?: boolean;
+  service_recovery?: boolean;
+  last_broadcast_id?: string | null;
+  last_broadcast_template?: string | null;
+  last_broadcast_at?: string | null;
+  last_broadcast_recipient_id?: string | null;
   created_at: string;
   updated_at: string;
   /** Set when the AI enrichment engine last successfully extracted
@@ -363,7 +372,7 @@ export type MessageTemplateStatus =
   | 'PENDING_DELETION';
 
 export type TemplateButton =
-  | { type: 'QUICK_REPLY'; text: string }
+  | { type: 'QUICK_REPLY'; text: string; payload?: string }
   | { type: 'URL'; text: string; url: string; example?: string }
   | { type: 'PHONE_NUMBER'; text: string; phone_number: string }
   | { type: 'COPY_CODE'; text: string; example: string };
@@ -393,6 +402,8 @@ export interface MessageTemplate {
   quality_score?: 'GREEN' | 'YELLOW' | 'RED';
   submission_error?: string;
   last_submitted_at?: string;
+  raw_components?: unknown[];
+  parameter_schema?: Record<string, unknown>;
   created_at: string;
 }
 
@@ -453,6 +464,16 @@ export interface Broadcast {
   template_variables?: Record<string, unknown>;
   audience_filter?: Record<string, unknown>;
   scheduled_at?: string;
+  sent_at?: string;
+  template_id?: string;
+  idempotency_key?: string;
+  header_media_url?: string;
+  header_media_id?: string;
+  body_parameter_values?: Record<string, unknown>;
+  button_parameter_values?: Record<number, string>;
+  default_reply_route?: Record<string, unknown>;
+  reply_attribution_window_hours?: number;
+  allow_service_recovery?: boolean;
   status: BroadcastStatus;
   total_recipients: number;
   sent_count: number;
@@ -478,6 +499,14 @@ export interface BroadcastRecipient {
   read_at?: string;
   replied_at?: string;
   error_message?: string;
+  failure_code?: string;
+  selected_reply_route?: Record<string, unknown>;
+  response_flow_id?: string;
+  response_automation_id?: string;
+  reply_type?: 'text' | 'quick_reply';
+  reply_payload?: string;
+  reply_text?: string;
+  routing_decision?: string;
   /**
    * Meta's message id, persisted when the broadcast send succeeds so
    * the webhook can mirror status updates back onto the recipient row.
@@ -512,6 +541,7 @@ export type AutomationStepType =
   | 'wait'
   | 'condition'
   | 'send_webhook'
+  | 'start_flow'
   | 'close_conversation';
 
 export type AutomationLogStatus = 'success' | 'partial' | 'failed';
@@ -603,6 +633,11 @@ export interface SendWebhookStepConfig {
   body_template?: string;
 }
 
+export interface StartFlowStepConfig {
+  flow_id: string;
+  entry_node_id?: string;
+}
+
 export type AutomationStepConfig =
   | SendMessageStepConfig
   | SendTemplateStepConfig
@@ -613,6 +648,7 @@ export type AutomationStepConfig =
   | WaitStepConfig
   | ConditionStepConfig
   | SendWebhookStepConfig
+  | StartFlowStepConfig
   | Record<string, never>
   | Record<string, unknown>;
 
