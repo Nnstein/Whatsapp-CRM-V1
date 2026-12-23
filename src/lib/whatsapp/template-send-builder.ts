@@ -42,6 +42,8 @@ export interface SendTimeParams {
   headerMediaUrl?: string;
   /** Alternative: send the media by Meta media id (from prior upload). */
   headerMediaId?: string;
+  /** Optional filename shown to the recipient for DOCUMENT headers. */
+  headerFilename?: string;
   /**
    * Per-button overrides keyed by the button's index in the
    * template's `buttons` array. Used for URL buttons with a {{1}}
@@ -65,7 +67,7 @@ type MetaSendParameter =
   | { type: 'text'; text: string; parameter_name?: string }
   | { type: 'image'; image: { link?: string; id?: string } }
   | { type: 'video'; video: { link?: string; id?: string } }
-  | { type: 'document'; document: { link?: string; id?: string } }
+  | { type: 'document'; document: { link?: string; id?: string; filename?: string } }
   | { type: 'coupon_code'; coupon_code: string }
   | { type: 'payload'; payload: string };
 
@@ -77,30 +79,45 @@ function buildHeaderComponent(
   if (!headerType) return null;
 
   if (headerType === 'text') {
-    const varCount = extractVariableIndices(template.header_content ?? '').length;
-    if (varCount === 0) return null;
+    const tokens = extractVariableTokens(template.header_content ?? '');
+    if (tokens.length === 0) return null;
     const rawHeader = template.sample_values?.header;
     const sampleStr = typeof rawHeader === 'string' ? rawHeader : Array.isArray(rawHeader) ? rawHeader[0] : undefined;
     const value = (params.headerText && params.headerText.trim()) || (sampleStr && sampleStr.trim()) || 'Notice';
+    const token = tokens[0];
     return {
       type: 'header',
-      parameters: [{ type: 'text', text: value }],
+      parameters: [
+        token?.name
+          ? { type: 'text', parameter_name: token.name, text: value }
+          : { type: 'text', text: value },
+      ],
     };
   }
 
+  const rawHeaderSample: unknown = template.sample_values?.header;
+  const headerSampleCandidate =
+    typeof rawHeaderSample === 'string'
+      ? rawHeaderSample
+      : Array.isArray(rawHeaderSample) && typeof rawHeaderSample[0] === 'string'
+        ? rawHeaderSample[0]
+        : undefined;
+  const sampleHeader =
+    headerSampleCandidate && /^https?:\/\//i.test(headerSampleCandidate.trim())
+      ? headerSampleCandidate.trim()
+      : undefined;
   const link =
-    params.headerMediaUrl ??
-    template.header_media_url ??
-    (typeof template.sample_values?.header === 'string'
-      ? template.sample_values.header
-      : undefined);
-  const id = params.headerMediaId;
+    params.headerMediaUrl?.trim() ||
+    template.header_media_url?.trim() ||
+    sampleHeader;
+  const id = params.headerMediaId?.trim() || undefined;
   if (!link && !id) {
     throw new Error(
       `${headerType} header requires a media link or id at send time — set header_media_url on the template or pass headerMediaUrl/headerMediaId.`,
     );
   }
   const mediaPayload: { link?: string; id?: string } = id ? { id } : { link };
+  const filename = params.headerFilename?.trim();
   return {
     type: 'header',
     parameters: [
@@ -108,7 +125,10 @@ function buildHeaderComponent(
         ? { type: 'image', image: mediaPayload }
         : headerType === 'video'
           ? { type: 'video', video: mediaPayload }
-          : { type: 'document', document: mediaPayload },
+          : {
+              type: 'document',
+              document: filename ? { ...mediaPayload, filename } : mediaPayload,
+            },
     ],
   };
 }

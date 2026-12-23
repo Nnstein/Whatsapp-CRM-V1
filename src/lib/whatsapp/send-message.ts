@@ -523,13 +523,25 @@ export async function sendMessageToConversation(
   // Compute rendered template body if applicable so stored content_text
   // has actual values ("Hello John") instead of raw placeholders ("Hello {{customer_name}}").
   let finalContentText = contentText;
+  const msgParams = templateMessageParams as
+    | { body?: string[]; headerMediaUrl?: string }
+    | undefined;
   if (messageType === 'template' && templateRow) {
-    const msgParams = templateMessageParams as { body?: string[] } | undefined;
     const bodyValues = msgParams?.body ?? templateParams ?? [];
     if (bodyValues.length > 0) {
       finalContentText = renderTemplateBody(templateRow.body_text, bodyValues);
+    } else if (!finalContentText && templateRow.body_text) {
+      finalContentText = templateRow.body_text;
     }
   }
+
+  const dbMediaUrl =
+    messageType === 'template'
+      ? msgParams?.headerMediaUrl?.trim() ||
+        templateRow?.header_media_url?.trim() ||
+        mediaUrl ||
+        null
+      : mediaUrl || null;
 
   const dbContentType =
     messageType === 'product' || messageType === 'product_list'
@@ -552,7 +564,7 @@ export async function sendMessageToConversation(
       sender_type: 'agent',
       content_type: dbContentType,
       content_text: dbContentText || null,
-      media_url: mediaUrl || null,
+      media_url: dbMediaUrl,
       template_name: templateName || null,
       message_id: waMessageId,
       status: 'sent',

@@ -36,3 +36,68 @@ describe('MessageBubble native WhatsApp orders', () => {
     expect(html).not.toContain('Unsupported message type')
   })
 })
+
+describe('MessageBubble rich templates', () => {
+  it('renders image header, body text, footer, and buttons for a template message', () => {
+    const message = {
+      id: 'message-tpl-1',
+      conversation_id: 'conversation-1',
+      sender_type: 'agent',
+      content_type: 'template',
+      content_text: 'Hi Nadia, welcome to BellaPierre Kuwait!',
+      media_url: 'https://example.com/welcome-banner.jpg',
+      template_name: 'welcome_promo',
+      status: 'sent',
+      created_at: '2026-12-23T12:00:00.000Z',
+    } as Message
+
+    const html = renderToStaticMarkup(
+      <MessageBubble
+        message={message}
+        templateMeta={{
+          name: 'welcome_promo',
+          header_type: 'image',
+          footer_text: 'Reply STOP to unsubscribe',
+          buttons: [
+            { type: 'QUICK_REPLY', text: 'Shop now' },
+            { type: 'URL', text: 'Visit store', url: 'https://example.com' },
+          ],
+        }}
+      />,
+    )
+
+    expect(html).toContain('https://example.com/welcome-banner.jpg')
+    expect(html).toContain('Hi Nadia, welcome to BellaPierre Kuwait!')
+    expect(html).toContain('Reply STOP to unsubscribe')
+    expect(html).toContain('Shop now')
+    expect(html).toContain('Visit store')
+  })
+
+  it('renders a document link card for document-header templates', () => {
+    const message = {
+      id: 'message-tpl-2',
+      conversation_id: 'conversation-1',
+      sender_type: 'agent',
+      content_type: 'template',
+      content_text: 'Here is our latest catalog.',
+      media_url: 'https://example.com/BellaPierre-Catalog.pdf',
+      template_name: 'catalog_pdf',
+      status: 'sent',
+      created_at: '2026-12-23T12:05:00.000Z',
+    } as Message
+
+    const html = renderToStaticMarkup(
+      <MessageBubble
+        message={message}
+        templateMeta={{
+          name: 'catalog_pdf',
+          header_type: 'document',
+        }}
+      />,
+    )
+
+    expect(html).toContain('href="https://example.com/BellaPierre-Catalog.pdf"')
+    expect(html).toContain('BellaPierre-Catalog.pdf')
+    expect(html).toContain('Here is our latest catalog.')
+  })
+})

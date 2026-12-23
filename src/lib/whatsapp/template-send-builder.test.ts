@@ -291,4 +291,66 @@ describe('buildSendComponents — end-to-end mix', () => {
     // URL button at index 1 emits a component.
     expect((components[2] as { index: string }).index).toBe('1');
   });
+
+  it('includes filename on DOCUMENT header when headerFilename is provided', () => {
+    const components = buildSendComponents(
+      row({
+        header_type: 'document',
+      }),
+      {
+        headerMediaUrl: 'https://example.com/catalog.pdf',
+        headerFilename: 'BellaPierre-Catalog.pdf',
+      },
+    );
+    expect(components).toEqual([
+      {
+        type: 'header',
+        parameters: [
+          {
+            type: 'document',
+            document: {
+              link: 'https://example.com/catalog.pdf',
+              filename: 'BellaPierre-Catalog.pdf',
+            },
+          },
+        ],
+      },
+    ]);
+  });
+
+  it('falls back to template header_media_url when caller passes empty headerMediaUrl', () => {
+    const components = buildSendComponents(
+      row({
+        header_type: 'image',
+        header_media_url: 'https://example.com/fallback.jpg',
+      }),
+      { headerMediaUrl: '   ' },
+    );
+    expect(components).toEqual([
+      {
+        type: 'header',
+        parameters: [
+          { type: 'image', image: { link: 'https://example.com/fallback.jpg' } },
+        ],
+      },
+    ]);
+  });
+
+  it('emits parameter_name for named TEXT header variables', () => {
+    const components = buildSendComponents(
+      row({
+        header_type: 'text',
+        header_content: 'Welcome {{customer_name}}',
+      }),
+      { headerText: 'Nadia' },
+    );
+    expect(components).toEqual([
+      {
+        type: 'header',
+        parameters: [
+          { type: 'text', parameter_name: 'customer_name', text: 'Nadia' },
+        ],
+      },
+    ]);
+  });
 });

@@ -368,9 +368,12 @@ export function ContactDetailView({
           message_type: 'template',
           template_name: template.name,
           template_language: template.language,
+          media_url: values.headerMediaUrl?.trim() || template.header_media_url?.trim() || undefined,
           template_message_params: {
             body: values.body,
             headerText: values.headerText,
+            headerMediaUrl: values.headerMediaUrl?.trim() || template.header_media_url?.trim() || undefined,
+            headerFilename: values.headerFilename,
             buttonParams: values.buttonParams,
           },
           template_params: values.body,

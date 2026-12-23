@@ -44,7 +44,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { MessageBubble } from "./message-bubble";
+import { MessageBubble, type TemplateBubbleMeta } from "./message-bubble";
 import { MessageActions } from "./message-actions";
 import {
   MessageComposer,
@@ -52,7 +52,7 @@ import {
   type SendMediaPayload,
 } from "./message-composer";
 import { deleteAccountMedia } from "@/lib/storage/upload-media";
-import { TemplatePicker } from "./template-picker";
+import { TemplatePicker, type TemplateSendValues } from "./template-picker";
 import { ProductPickerModal } from "./product-picker-modal";
 import { buildReplyPreview } from "./reply-quote";
 import { getEffectiveHandler } from "@/lib/inbox/handling-mode";
@@ -186,6 +186,30 @@ export function MessageThread({
   const [productModalOpen, setProductModalOpen] = useState(false);
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [reactions, setReactions] = useState<MessageReaction[]>([]);
+  const [templatesByName, setTemplatesByName] = useState<Record<string, TemplateBubbleMeta>>({});
+  const hasTemplateMessages = useMemo(
+    () => messages.some((m) => m.content_type === "template" && Boolean(m.template_name)),
+    [messages],
+  );
+  useEffect(() => {
+    if (!hasTemplateMessages) return;
+    let cancelled = false;
+    const supabase = createClient();
+    supabase
+      .from("message_templates")
+      .select("name, header_type, header_content, footer_text, buttons, language")
+      .then(({ data, error }) => {
+        if (cancelled || error || !data) return;
+        const map: Record<string, TemplateBubbleMeta> = {};
+        for (const row of data as TemplateBubbleMeta[]) {
+          if (row.name && !map[row.name]) map[row.name] = row;
+        }
+        setTemplatesByName((prev) => ({ ...map, ...prev }));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasTemplateMessages]);
   // Purely visual spin state for the manual-refresh button. The actual
   // refetch is fire-and-forget through `onRefresh` (which bumps the
   // parent's resyncToken); the 700ms spin is just feedback so the click
@@ -734,18 +758,29 @@ export function MessageThread({
   );
 
   const handleSendTemplate = useCallback(
-    async (
-      template: MessageTemplate,
-      values: {
-        body: string[];
-        headerText?: string;
-        buttonParams?: Record<number, string>;
-      },
-    ) => {
+    async (template: MessageTemplate, values: TemplateSendValues) => {
       if (!conversation) return;
 
       const renderedBody = renderTemplateBody(template.body_text, values.body);
+      const headerMediaUrl =
+        values.headerMediaUrl?.trim() ||
+        template.header_media_url?.trim() ||
+        undefined;
       const tempId = `temp-${Date.now()}`;
+
+      // Seed metadata immediately so the optimistic bubble renders headers,
+      // footer, and buttons before the background fetch resolves.
+      setTemplatesByName((prev) => ({
+        ...prev,
+        [template.name]: {
+          name: template.name,
+          header_type: template.header_type,
+          header_content: template.header_content,
+          footer_text: template.footer_text,
+          buttons: template.buttons,
+          language: template.language,
+        },
+      }));
 
       const optimisticMsg: Message = {
         id: tempId,
@@ -753,6 +788,7 @@ export function MessageThread({
         sender_type: "agent",
         content_type: "template",
         content_text: renderedBody,
+        media_url: headerMediaUrl,
         template_name: template.name,
         status: "sending",
         created_at: new Date().toISOString(),
@@ -768,13 +804,15 @@ export function MessageThread({
             message_type: "template",
             template_name: template.name,
             template_language: template.language,
-            // Structured params drive the new send-builder path
-            // (header media + URL button substitution). Body values
-            // are mirrored under both shapes so the route can fall
-            // back if the template row isn't found locally.
+            media_url: headerMediaUrl,
+            // Structured params drive the send-builder path (headers,
+            // media, document filename, URL/COPY_CODE buttons, body vars).
+            // Flat `template_params` mirrors body values as a fallback.
             template_message_params: {
               body: values.body,
               headerText: values.headerText,
+              headerMediaUrl,
+              headerFilename: values.headerFilename,
               buttonParams: values.buttonParams,
             },
             template_params: values.body,
@@ -1376,6 +1414,11 @@ export function MessageThread({
                           reactions={msgReactions}
                           currentUserId={user?.id}
                           onToggleReaction={handlePillToggle}
+                          templateMeta={
+                            msg.template_name
+                              ? templatesByName[msg.template_name]
+                              : undefined
+                          }
                         />
                       </MessageActions>
                     </>

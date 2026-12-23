@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { cn } from "@/lib/utils";
-import type { Message, MessageReaction } from "@/types";
+import type { Message, MessageReaction, MessageTemplate } from "@/types";
 import {
   Clock,
   Check,
@@ -14,12 +14,20 @@ import {
   ImageOff,
   CornerDownLeft,
   ShoppingCart,
+  ExternalLink,
+  Phone,
+  Copy,
 } from "lucide-react";
 import { formatMetaMoney } from "@/lib/whatsapp/meta-order";
 import { format } from "date-fns";
 import { ReplyQuote } from "./reply-quote";
 import { MessageReactions } from "./message-reactions";
 import { ImageLightbox } from "./image-lightbox";
+
+export type TemplateBubbleMeta = Pick<
+  MessageTemplate,
+  "name" | "header_type" | "header_content" | "footer_text" | "buttons" | "language"
+>;
 
 interface MessageBubbleProps {
   message: Message;
@@ -28,6 +36,8 @@ interface MessageBubbleProps {
   reactions?: MessageReaction[];
   currentUserId?: string;
   onToggleReaction?: (emoji: string) => void;
+  /** Optional template definition used to render rich headers, footers, and buttons. */
+  templateMeta?: TemplateBubbleMeta;
 }
 
 function StatusIcon({ status }: { status: Message["status"] }) {
@@ -57,9 +67,10 @@ function MediaUnavailable({ label }: { label: string }) {
 }
 
 function MediaImage({ url, alt }: { url: string; alt: string }) {
-  const [src, setSrc] = useState<string | null>(null);
+  const isProxy = url.startsWith("/api/whatsapp/media/");
+  const [src, setSrc] = useState<string | null>(isProxy ? null : url);
   const [error, setError] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(isProxy);
 
   const loadImage = useCallback(async () => {
     if (!url) return;
@@ -84,6 +95,11 @@ function MediaImage({ url, alt }: { url: string; alt: string }) {
   }, [url]);
 
   useEffect(() => {
+    if (!isProxy) {
+      setSrc(url);
+      setLoading(false);
+      return;
+    }
     loadImage();
     return () => {
       if (src?.startsWith("blob:")) {
@@ -91,7 +107,7 @@ function MediaImage({ url, alt }: { url: string; alt: string }) {
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadImage]);
+  }, [loadImage, isProxy, url]);
 
   if (error) {
     return (
@@ -118,7 +134,36 @@ function MediaImage({ url, alt }: { url: string; alt: string }) {
   );
 }
 
-function MessageContent({ message }: { message: Message }) {
+function inferTemplateMediaKind(
+  mediaUrl: string,
+  headerType?: TemplateBubbleMeta["header_type"],
+): "image" | "video" | "document" {
+  if (headerType === "image" || headerType === "video" || headerType === "document") {
+    return headerType;
+  }
+  const cleanPath = mediaUrl.split(/[?#]/)[0].toLowerCase();
+  if (/\.(mp4|3gp|mov|webm)$/.test(cleanPath)) return "video";
+  if (/\.(pdf|doc|docx|xls|xlsx|ppt|pptx|txt)$/.test(cleanPath)) return "document";
+  return "image";
+}
+
+function getDocumentLabel(mediaUrl: string): string {
+  try {
+    const pathname = new URL(mediaUrl).pathname;
+    const base = pathname.split("/").pop();
+    return base ? decodeURIComponent(base) : "Document";
+  } catch {
+    return "Document";
+  }
+}
+
+function MessageContent({
+  message,
+  templateMeta,
+}: {
+  message: Message;
+  templateMeta?: TemplateBubbleMeta;
+}) {
   switch (message.content_type) {
     case "text":
       return (
@@ -192,20 +237,130 @@ function MessageContent({ message }: { message: Message }) {
         </a>
       );
 
-    case "template":
+    case "template": {
+      const isAgent = message.sender_type === "agent" || message.sender_type === "bot";
+      const mediaKind = message.media_url
+        ? inferTemplateMediaKind(message.media_url, templateMeta?.header_type)
+        : null;
+      const showStaticTextHeader =
+        templateMeta?.header_type === "text" &&
+        Boolean(templateMeta.header_content) &&
+        !/\{\{[^}]+\}\}/.test(templateMeta.header_content!);
+
       return (
-        <div>
-          <span className="mb-1 inline-flex items-center gap-1 rounded bg-primary/20 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-            <LayoutTemplate className="h-3 w-3" />
-            Template
-          </span>
+        <div className="space-y-1.5">
+          <div className="flex items-center gap-1.5">
+            <span
+              className={cn(
+                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium",
+                isAgent
+                  ? "bg-primary-foreground/15 text-primary-foreground"
+                  : "bg-primary/20 text-primary",
+              )}
+              title={message.template_name || undefined}
+            >
+              <LayoutTemplate className="h-3 w-3" />
+              Template
+            </span>
+            {message.template_name && (
+              <span
+                className={cn(
+                  "truncate text-[10px]",
+                  isAgent ? "text-primary-foreground/70" : "text-muted-foreground",
+                )}
+              >
+                {message.template_name}
+              </span>
+            )}
+          </div>
+
+          {message.media_url && mediaKind === "image" && (
+            <div className="overflow-hidden rounded-lg">
+              <MediaImage
+                url={message.media_url}
+                alt={message.template_name || "Template image"}
+              />
+            </div>
+          )}
+
+          {message.media_url && mediaKind === "video" && (
+            <video
+              src={message.media_url}
+              controls
+              className="max-h-64 max-w-60 rounded-lg bg-black"
+            />
+          )}
+
+          {message.media_url && mediaKind === "document" && (
+            <a
+              href={message.media_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={cn(
+                "flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium transition-colors",
+                isAgent
+                  ? "bg-primary-foreground/15 text-primary-foreground hover:bg-primary-foreground/25"
+                  : "bg-background/60 text-foreground hover:bg-background",
+              )}
+            >
+              <FileText className="h-4 w-4 shrink-0" />
+              <span className="truncate">{getDocumentLabel(message.media_url)}</span>
+            </a>
+          )}
+
+          {showStaticTextHeader && (
+            <p dir="auto" className="text-sm font-semibold">
+              {templateMeta!.header_content}
+            </p>
+          )}
+
           {message.content_text && (
-            <p className="mt-1 whitespace-pre-wrap break-words text-sm">
+            <p dir="auto" className="whitespace-pre-wrap break-words text-sm">
               {message.content_text}
             </p>
           )}
+
+          {templateMeta?.footer_text && (
+            <p
+              dir="auto"
+              className={cn(
+                "text-xs italic",
+                isAgent ? "text-primary-foreground/75" : "text-muted-foreground",
+              )}
+            >
+              {templateMeta.footer_text}
+            </p>
+          )}
+
+          {templateMeta?.buttons && templateMeta.buttons.length > 0 && (
+            <div
+              className={cn(
+                "mt-2 divide-y border-t pt-1",
+                isAgent
+                  ? "divide-primary-foreground/20 border-primary-foreground/20"
+                  : "divide-border border-border",
+              )}
+            >
+              {templateMeta.buttons.map((btn, idx) => (
+                <div
+                  key={`${btn.type}-${idx}`}
+                  className={cn(
+                    "flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium",
+                    isAgent ? "text-primary-foreground/95" : "text-primary",
+                  )}
+                >
+                  {btn.type === "QUICK_REPLY" && <CornerDownLeft className="h-3 w-3 shrink-0" />}
+                  {btn.type === "URL" && <ExternalLink className="h-3 w-3 shrink-0" />}
+                  {btn.type === "PHONE_NUMBER" && <Phone className="h-3 w-3 shrink-0" />}
+                  {btn.type === "COPY_CODE" && <Copy className="h-3 w-3 shrink-0" />}
+                  <span className="truncate">{btn.text}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       );
+    }
 
     case "location":
       return (
@@ -293,6 +448,7 @@ export function MessageBubble({
   reactions,
   currentUserId,
   onToggleReaction,
+  templateMeta,
 }: MessageBubbleProps) {
   const isAgent = message.sender_type === "agent" || message.sender_type === "bot";
   const time = format(new Date(message.created_at), "HH:mm");
@@ -321,7 +477,7 @@ export function MessageBubble({
             onPrimary={isAgent}
           />
         )}
-        <MessageContent message={message} />
+        <MessageContent message={message} templateMeta={templateMeta} />
         <div
           className={cn(
             "mt-1 flex items-center gap-1",
