@@ -57,6 +57,7 @@ import { ProductPickerModal } from "./product-picker-modal";
 import { buildReplyPreview } from "./reply-quote";
 import { getEffectiveHandler } from "@/lib/inbox/handling-mode";
 import { buildOffCrmWhatsAppUrl } from "@/lib/broadcasts/composer";
+import { enrichMetaOrder, type MetaOrderProductRow } from "@/lib/whatsapp/meta-order";
 import { toast } from "sonner";
 
 interface ReplyDraft {
@@ -210,6 +211,26 @@ export function MessageThread({
       cancelled = true;
     };
   }, [hasTemplateMessages]);
+  const [catalogProductsForOrders, setCatalogProductsForOrders] = useState<MetaOrderProductRow[]>([]);
+  const hasOrderMessages = useMemo(
+    () => messages.some((m) => m.content_type === "order" && Boolean(m.order_data)),
+    [messages],
+  );
+  useEffect(() => {
+    if (!hasOrderMessages) return;
+    let cancelled = false;
+    const supabase = createClient();
+    supabase
+      .from("catalog_products")
+      .select("id, name, sku, image_url, images, external_product_id, meta_catalog_id, meta_retailer_id")
+      .then(({ data, error }) => {
+        if (cancelled || error || !data) return;
+        setCatalogProductsForOrders(data as MetaOrderProductRow[]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasOrderMessages]);
   // Purely visual spin state for the manual-refresh button. The actual
   // refetch is fire-and-forget through `onRefresh` (which bumps the
   // parent's resyncToken); the 700ms spin is just feedback so the click
@@ -1409,7 +1430,19 @@ export function MessageThread({
                         }}
                       >
                         <MessageBubble
-                          message={msg}
+                          message={
+                            msg.content_type === "order" &&
+                            msg.order_data &&
+                            catalogProductsForOrders.length > 0
+                              ? {
+                                  ...msg,
+                                  order_data: enrichMetaOrder(
+                                    msg.order_data,
+                                    catalogProductsForOrders,
+                                  ),
+                                }
+                              : msg
+                          }
                           reply={reply}
                           reactions={msgReactions}
                           currentUserId={user?.id}

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getCurrentAccount, toErrorResponse } from '@/lib/auth/account';
+import { enrichMetaOrder, resolveMetaOrderProducts } from '@/lib/whatsapp/meta-order';
 
 function bad(msg: string) {
   return NextResponse.json({ error: msg }, { status: 400 });
@@ -43,6 +44,51 @@ export async function GET(request: Request) {
     }
     if (!cart) {
       return NextResponse.json({ error: 'No open cart' }, { status: 404 });
+    }
+
+    // Retroactively resolve raw retailer IDs (e.g. UUIDs) on already-saved open carts.
+    const items = Array.isArray(cart.items) ? cart.items : [];
+    const unresolvedIds = items
+      .filter(
+        (item) =>
+          item.product_retailer_id &&
+          (!item.product_id || item.product_name === item.product_retailer_id),
+      )
+      .map((item) => item.product_retailer_id as string);
+
+    if (unresolvedIds.length > 0) {
+      try {
+        const products = await resolveMetaOrderProducts(supabase, {
+          accountId,
+          catalogId: cart.meta_catalog_id,
+          retailerIds: unresolvedIds,
+        });
+        if (products.length > 0) {
+          const enriched = enrichMetaOrder(
+            {
+              catalog_id: cart.meta_catalog_id || '',
+              currency: items[0]?.currency || 'SAR',
+              total: 0,
+              product_items: items.map((item) => ({
+                product_retailer_id: item.product_retailer_id || '',
+                product_id: item.product_id,
+                product_name: item.product_name,
+                quantity: item.quantity,
+                item_price: Number(item.product_price) || 0,
+                currency: item.currency || 'SAR',
+              })),
+            },
+            products,
+          );
+          cart.items = items.map((item, idx) => ({
+            ...item,
+            product_id: enriched.product_items[idx]?.product_id ?? item.product_id,
+            product_name: enriched.product_items[idx]?.product_name ?? item.product_name,
+          }));
+        }
+      } catch (resolveErr) {
+        console.warn('[carts GET] retroactive product-name resolution failed:', resolveErr);
+      }
     }
 
     return NextResponse.json({ cart });

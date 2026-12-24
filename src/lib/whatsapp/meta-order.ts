@@ -4,6 +4,7 @@ export interface MetaOrderItem {
   product_retailer_id: string
   product_id: string | null
   product_name: string
+  image_url?: string | null
   quantity: number
   item_price: number
   currency: string
@@ -21,8 +22,27 @@ export interface MetaOrderProductRow {
   id: string
   name: string
   sku?: string | null
+  image_url?: string | null
+  images?: string[] | null
+  external_product_id?: string | null
   meta_catalog_id?: string | null
   meta_retailer_id?: string | null
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+const PRODUCT_SELECT_FIELDS =
+  'id, name, sku, image_url, images, external_product_id, meta_catalog_id, meta_retailer_id'
+
+function resolveProductImage(product: MetaOrderProductRow): string | null {
+  if (typeof product.image_url === 'string' && product.image_url.trim()) {
+    return product.image_url.trim()
+  }
+  if (Array.isArray(product.images)) {
+    const first = product.images.find((u) => typeof u === 'string' && u.trim())
+    if (first) return first.trim()
+  }
+  return null
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -83,7 +103,7 @@ export function parseMetaOrder(value: unknown): MetaOrderData | null {
   }
 }
 
-/** Attach local product IDs/names while preserving the customer's submitted order. */
+/** Attach local product IDs/names/thumbnails while preserving the customer's submitted order. */
 export function enrichMetaOrder(
   order: MetaOrderData,
   products: MetaOrderProductRow[],
@@ -95,16 +115,37 @@ export function enrichMetaOrder(
       const linked = products.find((product) =>
         product.meta_catalog_id === order.catalog_id && product.meta_retailer_id === retailerId
       )
-      const legacy = products.find((product) =>
+      const metaRetailerScoped = products.filter((product) =>
+        product.meta_retailer_id === retailerId && (!product.meta_catalog_id || product.meta_catalog_id === order.catalog_id)
+      )
+      const metaRetailerAny = products.filter((product) => product.meta_retailer_id === retailerId)
+      const legacyScoped = products.find((product) =>
         product.id === retailerId && (!product.meta_catalog_id || product.meta_catalog_id === order.catalog_id)
+      )
+      const legacyAny = products.find((product) => product.id === retailerId)
+      const externalMatches = products.filter((product) =>
+        product.external_product_id === retailerId
       )
       const skuMatches = products.filter((product) =>
         product.sku === retailerId && (!product.meta_catalog_id || product.meta_catalog_id === order.catalog_id)
       )
-      const product = linked ?? legacy ?? (skuMatches.length === 1 ? skuMatches[0] : undefined)
-      return product
-        ? { ...item, product_id: product.id, product_name: product.name }
-        : item
+      const product =
+        linked ??
+        (metaRetailerScoped.length === 1 ? metaRetailerScoped[0] : undefined) ??
+        (metaRetailerAny.length === 1 ? metaRetailerAny[0] : undefined) ??
+        legacyScoped ??
+        legacyAny ??
+        (externalMatches.length === 1 ? externalMatches[0] : undefined) ??
+        (skuMatches.length === 1 ? skuMatches[0] : undefined)
+
+      if (!product) return item
+      const imageUrl = resolveProductImage(product) ?? item.image_url ?? null
+      return {
+        ...item,
+        product_id: product.id,
+        product_name: product.name,
+        ...(imageUrl ? { image_url: imageUrl } : {}),
+      }
     }),
   }
 }
@@ -151,7 +192,105 @@ export async function persistMetaOrderCart(
 }
 
 
-/** Resolve product names inside the source catalog, then atomically mirror the open cart. */
+/**
+ * Look up catalog_products matching Meta retailer IDs. Checks the exact
+ * (meta_catalog_id, meta_retailer_id) pair first, then falls back for any
+ * unresolved IDs across meta_retailer_id, UUID id, external_product_id, and sku
+ * so legacy / pre-047 / store-synced products resolve to real names.
+ */
+export async function resolveMetaOrderProducts(
+  db: SupabaseClient,
+  args: {
+    accountId: string
+    catalogId?: string | null
+    retailerIds: string[]
+  },
+): Promise<MetaOrderProductRow[]> {
+  const uniqueIds = [...new Set(args.retailerIds.map((id) => id.trim()).filter(Boolean))]
+  if (uniqueIds.length === 0) return []
+
+  const byId = new Map<string, MetaOrderProductRow>()
+  const addRows = (rows: MetaOrderProductRow[]) => {
+    for (const row of rows) {
+      if (row.id) byId.set(row.id, row)
+    }
+  }
+
+  let unresolved = uniqueIds
+
+  if (args.catalogId) {
+    const { data, error } = await db
+      .from('catalog_products')
+      .select(PRODUCT_SELECT_FIELDS)
+      .eq('account_id', args.accountId)
+      .eq('meta_catalog_id', args.catalogId)
+      .in('meta_retailer_id', uniqueIds)
+    if (error) throw new Error(`Failed to resolve WhatsApp cart products: ${error.message}`)
+
+    const rows = (data ?? []) as MetaOrderProductRow[]
+    addRows(rows)
+    const matchedRetailerIds = new Set(
+      rows.map((r) => r.meta_retailer_id).filter((id): id is string => Boolean(id)),
+    )
+    unresolved = uniqueIds.filter((id) => !matchedRetailerIds.has(id))
+  }
+
+  if (unresolved.length === 0) {
+    return Array.from(byId.values())
+  }
+
+  const uuidIds = unresolved.filter((id) => UUID_RE.test(id))
+  const fallbackQueries: Promise<{ label: string; data: unknown[] | null; error: { message: string } | null }>[] = [
+    Promise.resolve(
+      db
+        .from('catalog_products')
+        .select(PRODUCT_SELECT_FIELDS)
+        .eq('account_id', args.accountId)
+        .in('meta_retailer_id', unresolved),
+    ).then((res) => ({ label: 'meta_retailer_id', data: res.data, error: res.error })),
+    Promise.resolve(
+      db
+        .from('catalog_products')
+        .select(PRODUCT_SELECT_FIELDS)
+        .eq('account_id', args.accountId)
+        .in('sku', unresolved),
+    ).then((res) => ({ label: 'sku', data: res.data, error: res.error })),
+    Promise.resolve(
+      db
+        .from('catalog_products')
+        .select(PRODUCT_SELECT_FIELDS)
+        .eq('account_id', args.accountId)
+        .in('external_product_id', unresolved),
+    ).then((res) => ({ label: 'external_product_id', data: res.data, error: res.error })),
+  ]
+
+  if (uuidIds.length > 0) {
+    fallbackQueries.push(
+      Promise.resolve(
+        db
+          .from('catalog_products')
+          .select(PRODUCT_SELECT_FIELDS)
+          .eq('account_id', args.accountId)
+          .in('id', uuidIds),
+      ).then((res) => ({ label: 'id', data: res.data, error: res.error })),
+    )
+  }
+
+  const results = await Promise.all(fallbackQueries)
+  for (const res of results) {
+    if (res.error) {
+      console.warn(`[meta-order] fallback lookup by ${res.label} failed:`, res.error.message)
+      continue
+    }
+    if (res.data) {
+      addRows(res.data as MetaOrderProductRow[])
+    }
+  }
+
+  return Array.from(byId.values())
+}
+
+/** Resolve product names inside the source catalog (with legacy fallbacks), then atomically mirror the open cart. */
 export async function syncMetaOrderCart(
   db: SupabaseClient,
   args: {
@@ -163,15 +302,13 @@ export async function syncMetaOrderCart(
   },
 ): Promise<MetaOrderData> {
   const retailerIds = [...new Set(args.order.product_items.map((item) => item.product_retailer_id))]
-  const { data, error } = await db
-    .from('catalog_products')
-    .select('id, name, sku, meta_catalog_id, meta_retailer_id')
-    .eq('account_id', args.accountId)
-    .eq('meta_catalog_id', args.order.catalog_id)
-    .in('meta_retailer_id', retailerIds)
-  if (error) throw new Error(`Failed to resolve WhatsApp cart products: ${error.message}`)
+  const rows = await resolveMetaOrderProducts(db, {
+    accountId: args.accountId,
+    catalogId: args.order.catalog_id,
+    retailerIds,
+  })
 
-  const order = enrichMetaOrder(args.order, (data ?? []) as MetaOrderProductRow[])
+  const order = enrichMetaOrder(args.order, rows)
   await persistMetaOrderCart(db, { ...args, order })
   return order
 }

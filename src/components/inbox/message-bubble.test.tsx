@@ -35,6 +35,36 @@ describe('MessageBubble native WhatsApp orders', () => {
     expect(html).toContain('7.750')
     expect(html).not.toContain('Unsupported message type')
   })
+
+  it('renders product thumbnails on native WhatsApp order items when image_url is present', () => {
+    const order = parseMetaOrder({
+      catalog_id: 'catalog-1',
+      product_items: [{
+        product_retailer_id: '5209997a-196a-41db-b2b7-5fd746636163',
+        quantity: 1,
+        item_price: 11.75,
+        currency: 'KWD',
+      }],
+    })!
+    order.product_items[0].product_name = 'Liquid Gold'
+    order.product_items[0].image_url = 'https://example.com/liquid-gold.jpg'
+
+    const message = {
+      id: 'message-2',
+      conversation_id: 'conversation-1',
+      sender_type: 'customer',
+      content_type: 'order',
+      content_text: 'WhatsApp cart: 1 item · KWD 11.750',
+      order_data: order,
+      status: 'delivered',
+      created_at: '2026-12-24T02:20:00.000Z',
+    } as Message
+
+    const html = renderToStaticMarkup(<MessageBubble message={message} />)
+    expect(html).toContain('src="https://example.com/liquid-gold.jpg"')
+    expect(html).toContain('Liquid Gold')
+    expect(html).toContain('11.750')
+  })
 })
 
 describe('MessageBubble rich templates', () => {

@@ -408,12 +408,24 @@ function MessageContent({
               {quantity} {quantity === 1 ? "item" : "items"}
             </span>
           </div>
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             {order.product_items.map((item) => (
-              <div key={item.product_retailer_id} className="flex items-start justify-between gap-3 text-sm">
-                <span className="min-w-0 break-words">
-                  {item.quantity} × {item.product_name}
-                </span>
+              <div key={item.product_retailer_id} className="flex items-start justify-between gap-2.5 text-sm">
+                <div className="flex min-w-0 items-start gap-2">
+                  {item.image_url && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={item.image_url}
+                      alt={item.product_name}
+                      className="h-9 w-9 shrink-0 rounded-md object-cover bg-background/60"
+                    />
+                  )}
+                  <span className="min-w-0 break-words leading-snug">
+                    <span className="font-medium">
+                      {item.quantity} × {item.product_name}
+                    </span>
+                  </span>
+                </div>
                 <span className="shrink-0 text-xs text-muted-foreground">
                   {formatMetaMoney(item.item_price * item.quantity, item.currency)}
                 </span>

@@ -101,6 +101,70 @@ describe('enrichMetaOrder', () => {
       product_name: 'bellapierre-blush',
     })
   })
+
+  it('matches legacy UUID product id, external_product_id, and sku and attaches image_url', () => {
+    const multiOrder = parseMetaOrder({
+      catalog_id: 'catalog-1',
+      product_items: [
+        {
+          product_retailer_id: '5209997a-196a-41db-b2b7-5fd746636163',
+          quantity: 1,
+          item_price: 11.75,
+          currency: 'KWD',
+        },
+        {
+          product_retailer_id: 'zid-prod-42',
+          quantity: 1,
+          item_price: 12.5,
+          currency: 'KWD',
+        },
+        {
+          product_retailer_id: 'SKU-BB-01',
+          quantity: 2,
+          item_price: 5.0,
+          currency: 'KWD',
+        },
+      ],
+    })!
+
+    const enriched = enrichMetaOrder(multiOrder, [
+      {
+        id: '5209997a-196a-41db-b2b7-5fd746636163',
+        name: 'Liquid Gold',
+        image_url: 'https://example.com/liquid-gold.jpg',
+        meta_catalog_id: null,
+        meta_retailer_id: null,
+      },
+      {
+        id: 'uuid-derma',
+        name: 'Derma Renew BB Cream',
+        images: ['https://example.com/derma-bb.jpg'],
+        external_product_id: 'zid-prod-42',
+        meta_catalog_id: null,
+      },
+      {
+        id: 'uuid-primer',
+        name: 'HD Primer',
+        sku: 'SKU-BB-01',
+        meta_catalog_id: 'catalog-1',
+      },
+    ])
+
+    expect(enriched.product_items[0]).toMatchObject({
+      product_id: '5209997a-196a-41db-b2b7-5fd746636163',
+      product_name: 'Liquid Gold',
+      image_url: 'https://example.com/liquid-gold.jpg',
+    })
+    expect(enriched.product_items[1]).toMatchObject({
+      product_id: 'uuid-derma',
+      product_name: 'Derma Renew BB Cream',
+      image_url: 'https://example.com/derma-bb.jpg',
+    })
+    expect(enriched.product_items[2]).toMatchObject({
+      product_id: 'uuid-primer',
+      product_name: 'HD Primer',
+    })
+  })
 })
 
 describe('formatMetaOrderPreview', () => {
@@ -186,5 +250,112 @@ describe('syncMetaOrderCart', () => {
     expect(eqCatalog).toHaveBeenCalledWith('meta_catalog_id', 'catalog-1')
     expect(inMock).toHaveBeenCalledWith('meta_retailer_id', ['bellapierre-blush'])
     expect(rpc).toHaveBeenCalledOnce()
+  })
+
+  it('falls back to id/sku/external_product_id lookup when meta_retailer_id lookup misses', async () => {
+    const legacyUuid = '5209997a-196a-41db-b2b7-5fd746636163'
+    const order = parseMetaOrder({
+      catalog_id: 'catalog-1',
+      product_items: [
+        {
+          product_retailer_id: legacyUuid,
+          quantity: 1,
+          item_price: 11.75,
+          currency: 'KWD',
+        },
+      ],
+    })!
+
+    const inCalls: Array<{ col: string; values: unknown[] }> = []
+    const from = vi.fn().mockImplementation(() => ({
+      select: () => {
+        let eqCount = 0
+        const chain: {
+          eq: () => typeof chain
+          in: (col: string, values: unknown[]) => Promise<{ data: unknown[]; error: null }>
+        } = {
+          eq: () => {
+            eqCount++
+            return chain
+          },
+          in: async (col: string, values: unknown[]) => {
+            inCalls.push({ col, values })
+            if (eqCount === 2) {
+              // Exact (account_id, meta_catalog_id) lookup returns empty (legacy row has NULL meta columns).
+              return { data: [], error: null }
+            }
+            if (col === 'id') {
+              return {
+                data: [
+                  {
+                    id: legacyUuid,
+                    name: 'Liquid Gold',
+                    image_url: 'https://example.com/liquid-gold.jpg',
+                    meta_catalog_id: null,
+                    meta_retailer_id: null,
+                  },
+                ],
+                error: null,
+              }
+            }
+            return { data: [], error: null }
+          },
+        }
+        return chain
+      },
+    }))
+    const rpc = vi.fn().mockResolvedValue({ data: 'cart-1', error: null })
+    const db = { from, rpc } as unknown as SupabaseClient
+
+    const enriched = await syncMetaOrderCart(db, {
+      accountId: 'account-1',
+      contactId: 'contact-1',
+      conversationId: 'conversation-1',
+      metaMessageId: 'wamid.2',
+      order,
+    })
+
+    expect(enriched.product_items[0]).toMatchObject({
+      product_id: legacyUuid,
+      product_name: 'Liquid Gold',
+      image_url: 'https://example.com/liquid-gold.jpg',
+    })
+    expect(inCalls).toContainEqual({ col: 'id', values: [legacyUuid] })
+    expect(rpc).toHaveBeenCalledWith(
+      'sync_meta_order_cart',
+      expect.objectContaining({ p_order: enriched }),
+    )
+  })
+
+  it('does not pass non-UUID retailer IDs to .in("id", ...)', async () => {
+    const order = parseMetaOrder(payload)!
+    const inCols: string[] = []
+    const from = vi.fn().mockImplementation(() => ({
+      select: () => {
+        const chain: {
+          eq: () => typeof chain
+          in: (col: string) => Promise<{ data: unknown[]; error: null }>
+        } = {
+          eq: () => chain,
+          in: async (col: string) => {
+            inCols.push(col)
+            return { data: [], error: null }
+          },
+        }
+        return chain
+      },
+    }))
+    const rpc = vi.fn().mockResolvedValue({ data: 'cart-1', error: null })
+    const db = { from, rpc } as unknown as SupabaseClient
+
+    await syncMetaOrderCart(db, {
+      accountId: 'account-1',
+      contactId: 'contact-1',
+      conversationId: 'conversation-1',
+      metaMessageId: 'wamid.3',
+      order,
+    })
+
+    expect(inCols).not.toContain('id')
   })
 })
