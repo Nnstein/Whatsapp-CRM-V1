@@ -29,6 +29,7 @@ import {
   DialogFooter,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
 import {
   Upload,
   FileText,
@@ -136,6 +137,7 @@ export function ImportModal({
     new Map()
   );
   const [importing, setImporting] = useState(false);
+  const [markAsOptedIn, setMarkAsOptedIn] = useState(false);
   const [result, setResult] = useState<{
     imported: number;
     skipped: number;
@@ -149,6 +151,7 @@ export function ImportModal({
     setHasTagsColumn(false);
     setHasCompanyColumn(false);
     setTagColorByKey(new Map());
+    setMarkAsOptedIn(false);
     setResult(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
   }
@@ -278,6 +281,7 @@ export function ImportModal({
           email: row.email || null,
           company: row.company || null,
           language: normalizeLanguageCode(row.language),
+          marketing_opt_in: markAsOptedIn,
         }));
 
         const { data, error } = await supabase
@@ -489,6 +493,22 @@ export function ImportModal({
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
           {preview.length > 0 && !result && (
             <div className="space-y-3">
+              <label className="flex items-start gap-2.5 rounded-lg border border-border bg-muted/30 px-3 py-2.5 cursor-pointer">
+                <Checkbox
+                  checked={markAsOptedIn}
+                  onCheckedChange={(checked) => setMarkAsOptedIn(Boolean(checked))}
+                  className="mt-0.5"
+                />
+                <div className="min-w-0">
+                  <p className="text-xs font-medium text-popover-foreground">
+                    Mark imported contacts as WhatsApp marketing opted-in
+                  </p>
+                  <p className="text-[11px] text-muted-foreground">
+                    Only enable if these contacts have given explicit opt-in consent.
+                  </p>
+                </div>
+              </label>
+
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="text-[11px] font-semibold tracking-[0.14em] text-muted-foreground uppercase">
                   Preview · first {preview.length}

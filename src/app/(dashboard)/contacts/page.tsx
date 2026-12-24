@@ -48,6 +48,8 @@ import {
   SlidersHorizontal,
   Filter,
   X,
+  CheckCircle2,
+  Ban,
 } from 'lucide-react';
 import { ContactForm } from '@/components/contacts/contact-form';
 import { ContactDetailView } from '@/components/contacts/contact-detail-view';
@@ -57,6 +59,10 @@ import { useCan } from '@/hooks/use-can';
 import { GatedButton } from '@/components/ui/gated-button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { getLanguageLabel } from '@/lib/i18n/language-detector';
+import {
+  CONSENT_BADGE_CLASSES,
+  getContactConsentStatus,
+} from '@/lib/contacts/consent';
 
 const PAGE_SIZE = 25;
 
@@ -92,6 +98,7 @@ export default function ContactsPage() {
   // Bulk selection (page-scoped — only the loaded rows are selectable)
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkUpdatingConsent, setBulkUpdatingConsent] = useState(false);
 
   // All tags for display
   const [tagsMap, setTagsMap] = useState<Record<string, Tag>>({});
@@ -313,6 +320,73 @@ export default function ContactsPage() {
     setBulkDeleteOpen(false);
   }
 
+  async function handleBulkConsent(optIn: boolean) {
+    const ids = [...selected];
+    if (ids.length === 0) return;
+    setBulkUpdatingConsent(true);
+    const now = new Date().toISOString();
+    const { error } = await supabase
+      .from('contacts')
+      .update(
+        optIn
+          ? {
+              marketing_opt_in: true,
+              marketing_opt_out: false,
+              unsubscribed_at: null,
+              updated_at: now,
+            }
+          : {
+              marketing_opt_in: false,
+              marketing_opt_out: true,
+              unsubscribed_at: now,
+              updated_at: now,
+            },
+      )
+      .in('id', ids);
+
+    if (error) {
+      toast.error('Failed to update marketing consent');
+    } else {
+      toast.success(
+        `${ids.length} contact${ids.length === 1 ? '' : 's'} marked as marketing ${optIn ? 'opted-in' : 'opted-out'}`,
+      );
+      setSelected(new Set());
+      fetchContacts();
+    }
+    setBulkUpdatingConsent(false);
+  }
+
+  async function handleToggleSingleConsent(contact: Contact, optIn: boolean) {
+    const now = new Date().toISOString();
+    const { error } = await supabase
+      .from('contacts')
+      .update(
+        optIn
+          ? {
+              marketing_opt_in: true,
+              marketing_opt_out: false,
+              unsubscribed_at: null,
+              updated_at: now,
+            }
+          : {
+              marketing_opt_in: false,
+              marketing_opt_out: true,
+              unsubscribed_at: now,
+              updated_at: now,
+            },
+      )
+      .eq('id', contact.id);
+
+    if (error) {
+      toast.error('Failed to update marketing consent');
+    } else {
+      toast.success(
+        `${contact.name || contact.phone} marked as marketing ${optIn ? 'opted-in' : 'opted-out'}`,
+      );
+      fetchContacts();
+    }
+  }
+
   const totalPages = Math.ceil(totalCount / PAGE_SIZE);
   const hasNext = page < totalPages - 1;
   const hasPrev = page > 0;
@@ -504,7 +578,7 @@ export default function ContactsPage() {
             <span className="font-medium">{selected.size}</span>{' '}
             {selected.size === 1 ? 'contact' : 'contacts'} selected
           </p>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Button
               variant="ghost"
               size="sm"
@@ -513,6 +587,28 @@ export default function ContactsPage() {
             >
               Clear
             </Button>
+            <GatedButton
+              variant="outline"
+              size="sm"
+              canAct={canEdit}
+              disabled={bulkUpdatingConsent}
+              gateReason="update contact consent"
+              onClick={() => void handleBulkConsent(true)}
+            >
+              <CheckCircle2 className="size-4 text-emerald-600 dark:text-emerald-400" />
+              Mark Opted-In
+            </GatedButton>
+            <GatedButton
+              variant="outline"
+              size="sm"
+              canAct={canEdit}
+              disabled={bulkUpdatingConsent}
+              gateReason="update contact consent"
+              onClick={() => void handleBulkConsent(false)}
+            >
+              <Ban className="size-4 text-amber-600 dark:text-amber-400" />
+              Mark Opted-Out
+            </GatedButton>
             <GatedButton
               variant="destructive"
               size="sm"
@@ -546,6 +642,7 @@ export default function ContactsPage() {
               <TableHead className="text-muted-foreground hidden md:table-cell">Email</TableHead>
               <TableHead className="text-muted-foreground hidden lg:table-cell">Company</TableHead>
               <TableHead className="text-muted-foreground hidden sm:table-cell">Language</TableHead>
+              <TableHead className="text-muted-foreground hidden sm:table-cell">Consent</TableHead>
               <TableHead className="text-muted-foreground hidden md:table-cell">Tags</TableHead>
               <TableHead className="text-muted-foreground hidden lg:table-cell">Created</TableHead>
               <TableHead className="text-muted-foreground w-12" />
@@ -554,7 +651,7 @@ export default function ContactsPage() {
           <TableBody>
             {loading ? (
               <TableRow className="border-border">
-                <TableCell colSpan={8} className="text-center py-12">
+                <TableCell colSpan={10} className="text-center py-12">
                   <div className="flex flex-col items-center gap-2">
                     <Loader2 className="size-6 animate-spin text-primary" />
                     <p className="text-sm text-muted-foreground">Loading contacts...</p>
@@ -563,7 +660,7 @@ export default function ContactsPage() {
               </TableRow>
             ) : contacts.length === 0 ? (
               <TableRow className="border-border">
-                <TableCell colSpan={8} className="text-center py-12">
+                <TableCell colSpan={10} className="text-center py-12">
                   <div className="flex flex-col items-center gap-2">
                     <Users className="size-8 text-muted-foreground" />
                     <p className="text-sm text-muted-foreground">
@@ -615,6 +712,18 @@ export default function ContactsPage() {
                   </TableCell>
                   <TableCell className="text-muted-foreground hidden sm:table-cell text-xs font-medium">
                     {getLanguageLabel(contact.language)}
+                  </TableCell>
+                  <TableCell className="hidden sm:table-cell">
+                    {(() => {
+                      const consent = getContactConsentStatus(contact);
+                      return (
+                        <span
+                          className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium whitespace-nowrap ${CONSENT_BADGE_CLASSES[consent.tone]}`}
+                        >
+                          {consent.label}
+                        </span>
+                      );
+                    })()}
                   </TableCell>
                   <TableCell className="hidden md:table-cell">
                     <div className="flex flex-wrap gap-1">
@@ -676,6 +785,27 @@ export default function ContactsPage() {
                           <Pencil className="size-4" />
                           Edit
                         </DropdownMenuItem>
+                        {canEdit && (
+                          <DropdownMenuItem
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleToggleSingleConsent(contact, !contact.marketing_opt_in);
+                            }}
+                            className="text-popover-foreground focus:bg-muted focus:text-foreground"
+                          >
+                            {contact.marketing_opt_in ? (
+                              <>
+                                <Ban className="size-4" />
+                                Mark marketing opted-out
+                              </>
+                            ) : (
+                              <>
+                                <CheckCircle2 className="size-4" />
+                                Mark marketing opted-in
+                              </>
+                            )}
+                          </DropdownMenuItem>
+                        )}
                         <DropdownMenuSeparator className="bg-border" />
                         <DropdownMenuItem
                           variant="destructive"

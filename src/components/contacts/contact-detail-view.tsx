@@ -25,6 +25,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Switch } from '@/components/ui/switch';
 import {
   Phone,
   Mail,
@@ -39,8 +40,14 @@ import {
   DollarSign,
   LayoutTemplate,
   ArrowDownToLine,
+  ShieldCheck,
 } from 'lucide-react';
 import { ImportChatModal } from '@/components/chat-import/import-chat-modal';
+import {
+  buildConsentUpdate,
+  CONSENT_BADGE_CLASSES,
+  getContactConsentStatus,
+} from '@/lib/contacts/consent';
 
 interface ContactDetailViewProps {
   open: boolean;
@@ -79,6 +86,10 @@ export function ContactDetailView({
   const [editEmail, setEditEmail] = useState('');
   const [editCompany, setEditCompany] = useState('');
   const [editLanguage, setEditLanguage] = useState('en');
+  const [editMarketingOptIn, setEditMarketingOptIn] = useState(false);
+  const [editMarketingOptOut, setEditMarketingOptOut] = useState(false);
+  const [editServiceRecovery, setEditServiceRecovery] = useState(false);
+  const [editInvalidNumber, setEditInvalidNumber] = useState(false);
   const [savingDetails, setSavingDetails] = useState(false);
 
   // Tags tab
@@ -119,6 +130,10 @@ export function ContactDetailView({
       setEditEmail(data.email ?? '');
       setEditCompany(data.company ?? '');
       setEditLanguage(data.language ?? 'en');
+      setEditMarketingOptIn(Boolean(data.marketing_opt_in));
+      setEditMarketingOptOut(Boolean(data.marketing_opt_out));
+      setEditServiceRecovery(Boolean(data.service_recovery));
+      setEditInvalidNumber(Boolean(data.invalid_number));
     }
     setLoading(false);
   }, [contactId, supabase]);
@@ -228,6 +243,13 @@ export function ContactDetailView({
         email: editEmail.trim() || null,
         company: editCompany.trim() || null,
         language: editLanguage || 'en',
+        ...buildConsentUpdate({
+          marketing_opt_in: editMarketingOptIn,
+          marketing_opt_out: editMarketingOptOut,
+          service_recovery: editServiceRecovery,
+          invalid_number: editInvalidNumber,
+          existingUnsubscribedAt: contact?.unsubscribed_at,
+        }),
         updated_at: new Date().toISOString(),
       })
       .eq('id', contactId);
@@ -431,9 +453,21 @@ export function ContactDetailView({
                   </AvatarFallback>
                 </Avatar>
                 <div className="flex-1 min-w-0">
-                  <SheetTitle className="text-popover-foreground truncate">
-                    {contact.name || 'Unknown'}
-                  </SheetTitle>
+                  <div className="flex items-center gap-2 min-w-0">
+                    <SheetTitle className="text-popover-foreground truncate">
+                      {contact.name || 'Unknown'}
+                    </SheetTitle>
+                    {(() => {
+                      const consent = getContactConsentStatus(contact);
+                      return (
+                        <span
+                          className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${CONSENT_BADGE_CLASSES[consent.tone]}`}
+                        >
+                          {consent.label}
+                        </span>
+                      );
+                    })()}
+                  </div>
                   <SheetDescription className="text-muted-foreground text-xs mt-0.5">
                     Contact details
                   </SheetDescription>
@@ -575,6 +609,75 @@ export function ContactDetailView({
                       <option value="hi">🇮🇳 Hindi (हिन्दी)</option>
                     </select>
                   </div>
+
+                  {/* Broadcast Consent */}
+                  <div className="space-y-2.5 rounded-lg border border-border bg-muted/30 p-3">
+                    <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                      <ShieldCheck className="size-3.5 text-primary" />
+                      Broadcast Consent
+                    </div>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium text-foreground">Marketing opt-in</p>
+                        <p className="text-[11px] text-muted-foreground">
+                          Allow WhatsApp marketing broadcasts
+                        </p>
+                      </div>
+                      <Switch
+                        checked={editMarketingOptIn}
+                        onCheckedChange={(checked) => {
+                          const next = Boolean(checked);
+                          setEditMarketingOptIn(next);
+                          if (next) setEditMarketingOptOut(false);
+                        }}
+                        aria-label="Marketing opt-in"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium text-foreground">Marketing opted out</p>
+                        <p className="text-[11px] text-muted-foreground">
+                          Suppress all broadcast messages
+                        </p>
+                      </div>
+                      <Switch
+                        checked={editMarketingOptOut}
+                        onCheckedChange={(checked) => {
+                          const next = Boolean(checked);
+                          setEditMarketingOptOut(next);
+                          if (next) setEditMarketingOptIn(false);
+                        }}
+                        aria-label="Marketing opted out"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium text-foreground">Service recovery</p>
+                        <p className="text-[11px] text-muted-foreground">
+                          Block promo broadcasts (utility only if allowed)
+                        </p>
+                      </div>
+                      <Switch
+                        checked={editServiceRecovery}
+                        onCheckedChange={(checked) => setEditServiceRecovery(Boolean(checked))}
+                        aria-label="Service recovery"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-xs font-medium text-foreground">Invalid number</p>
+                        <p className="text-[11px] text-muted-foreground">
+                          Exclude from all broadcasts
+                        </p>
+                      </div>
+                      <Switch
+                        checked={editInvalidNumber}
+                        onCheckedChange={(checked) => setEditInvalidNumber(Boolean(checked))}
+                        aria-label="Invalid number"
+                      />
+                    </div>
+                  </div>
+
                   <Button
                     onClick={saveDetails}
                     disabled={savingDetails}

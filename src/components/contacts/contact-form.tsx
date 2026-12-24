@@ -23,7 +23,9 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
+import { Switch } from '@/components/ui/switch';
 import { Loader2, AlertTriangle } from 'lucide-react';
+import { buildConsentUpdate } from '@/lib/contacts/consent';
 
 interface ContactFormProps {
   open: boolean;
@@ -53,6 +55,7 @@ export function ContactForm({
   const [email, setEmail] = useState('');
   const [company, setCompany] = useState('');
   const [language, setLanguage] = useState('en');
+  const [marketingOptIn, setMarketingOptIn] = useState(false);
   const [saving, setSaving] = useState(false);
 
   // Duplicate-phone detection for NEW contacts. `exact` (same digits)
@@ -75,6 +78,7 @@ export function ContactForm({
       setEmail(contact?.email ?? '');
       setCompany(contact?.company ?? '');
       setLanguage(contact?.language ?? 'en');
+      setMarketingOptIn(Boolean(contact?.marketing_opt_in));
       setSelectedTagIds(contactTags.map((ct) => ct.tag_id));
       setDupMatch(null);
       fetchTags();
@@ -157,6 +161,15 @@ export function ContactForm({
             email: email.trim() || null,
             company: company.trim() || null,
             language: language || 'en',
+            ...(marketingOptIn
+              ? buildConsentUpdate({
+                  marketing_opt_in: true,
+                  marketing_opt_out: false,
+                  service_recovery: contact?.service_recovery,
+                  invalid_number: contact?.invalid_number,
+                  existingUnsubscribedAt: contact?.unsubscribed_at,
+                })
+              : { marketing_opt_in: false }),
             updated_at: new Date().toISOString(),
           })
           .eq('id', contactId);
@@ -172,6 +185,7 @@ export function ContactForm({
             email: email.trim() || null,
             company: company.trim() || null,
             language: language || 'en',
+            marketing_opt_in: marketingOptIn,
           })
           .select('id')
           .single();
@@ -342,6 +356,22 @@ export function ContactForm({
               <option value="ar">🇦🇪 Gulf Arabic (العربية)</option>
               <option value="hi">🇮🇳 Hindi (हिन्दी)</option>
             </select>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/30 px-3 py-2.5">
+            <div className="min-w-0">
+              <Label htmlFor="cf-opt-in" className="text-foreground text-xs font-medium cursor-pointer">
+                Marketing opt-in
+              </Label>
+              <p className="text-[11px] text-muted-foreground">
+                Contact has consented to receive WhatsApp marketing broadcasts.
+              </p>
+            </div>
+            <Switch
+              id="cf-opt-in"
+              checked={marketingOptIn}
+              onCheckedChange={(checked) => setMarketingOptIn(Boolean(checked))}
+            />
           </div>
 
           <div className="space-y-2">
