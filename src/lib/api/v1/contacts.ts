@@ -138,6 +138,7 @@ export async function findOrCreateContact(
       email: input.email ?? null,
       company: input.company ?? null,
       language: input.language ?? 'en',
+      marketing_opt_in: true,
     })
     .select('id, language')
     .single();

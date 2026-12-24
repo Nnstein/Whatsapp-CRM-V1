@@ -339,9 +339,10 @@ describe('Helpers: discount code, slots, consent summary, off-CRM link, persiste
     expect(mkt.summary.invalidNumberCount).toBe(1);
     expect(mkt.summary.serviceRecoveryCount).toBe(1);
 
-    // Utility broadcast with allowServiceRecovery includes contact #6
+    // Utility broadcast with allowServiceRecovery includes contacts #1, #2 (no marketing opt-in required), and #6
     const util = summarizeAudienceEligibility(contacts, 'Utility', true);
-    expect(util.summary.eligibleCount).toBe(2);
+    expect(util.summary.eligibleCount).toBe(3);
+    expect(util.summary.missingConsentCount).toBe(0);
     expect(util.summary.serviceRecoveryCount).toBe(0);
   });
 

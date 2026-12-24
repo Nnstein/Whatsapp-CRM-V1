@@ -7,7 +7,14 @@ export interface BroadcastContactEligibility {
 }
 
 export interface BroadcastEligibilityOptions {
-  category: 'Marketing' | 'Utility' | 'Authentication'
+  category:
+    | 'Marketing'
+    | 'Utility'
+    | 'Authentication'
+    | 'MARKETING'
+    | 'UTILITY'
+    | 'AUTHENTICATION'
+    | string
   allowServiceRecovery?: boolean
 }
 
@@ -16,13 +23,14 @@ export function getBroadcastEligibility(
   contact: BroadcastContactEligibility,
   options: BroadcastEligibilityOptions,
 ): { eligible: boolean; reason?: string } {
-  if (!contact.marketing_opt_in) return { eligible: false, reason: 'marketing_consent_required' }
+  const isMarketing = options.category.toLowerCase() === 'marketing'
+  if (isMarketing && !contact.marketing_opt_in) return { eligible: false, reason: 'marketing_consent_required' }
   if (contact.marketing_opt_out) return { eligible: false, reason: 'marketing_opted_out' }
   if (contact.unsubscribed_at) return { eligible: false, reason: 'unsubscribed' }
   if (contact.invalid_number) return { eligible: false, reason: 'invalid_number' }
   if (
     contact.service_recovery &&
-    !(options.allowServiceRecovery && options.category !== 'Marketing')
+    !(options.allowServiceRecovery && !isMarketing)
   ) {
     return { eligible: false, reason: 'service_recovery' }
   }

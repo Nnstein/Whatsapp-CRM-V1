@@ -268,6 +268,7 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
         account_id: accountId,
         phone,
         name: uniqueByPhone.get(phone)?.name ?? null,
+        marketing_opt_in: true,
       }));
 
     const INSERT_CHUNK = 200;

@@ -16,6 +16,18 @@ describe('getBroadcastEligibility', () => {
       .toEqual({ eligible: false, reason: 'marketing_consent_required' })
   })
 
+  it('requires explicit marketing consent for uppercase MARKETING category', () => {
+    expect(getBroadcastEligibility({ ...eligible, marketing_opt_in: false }, { category: 'MARKETING' }))
+      .toEqual({ eligible: false, reason: 'marketing_consent_required' })
+  })
+
+  it('allows Utility and Authentication templates without marketing opt-in', () => {
+    expect(getBroadcastEligibility({ ...eligible, marketing_opt_in: false }, { category: 'Utility' }))
+      .toEqual({ eligible: true })
+    expect(getBroadcastEligibility({ ...eligible, marketing_opt_in: false }, { category: 'Authentication' }))
+      .toEqual({ eligible: true })
+  })
+
   it.each([
     [{ marketing_opt_out: true }, 'marketing_opted_out'],
     [{ unsubscribed_at: '2026-12-21T00:00:00Z' }, 'unsubscribed'],
@@ -43,6 +55,10 @@ describe('getBroadcastEligibility', () => {
     expect(getBroadcastEligibility(
       { ...eligible, service_recovery: true },
       { category: 'Marketing', allowServiceRecovery: true },
+    )).toEqual({ eligible: false, reason: 'service_recovery' })
+    expect(getBroadcastEligibility(
+      { ...eligible, service_recovery: true },
+      { category: 'MARKETING', allowServiceRecovery: true },
     )).toEqual({ eligible: false, reason: 'service_recovery' })
   })
 })

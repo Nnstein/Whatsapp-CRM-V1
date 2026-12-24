@@ -137,7 +137,7 @@ export function ImportModal({
     new Map()
   );
   const [importing, setImporting] = useState(false);
-  const [markAsOptedIn, setMarkAsOptedIn] = useState(false);
+  const [markAsOptedIn, setMarkAsOptedIn] = useState(true);
   const [result, setResult] = useState<{
     imported: number;
     skipped: number;
@@ -151,7 +151,7 @@ export function ImportModal({
     setHasTagsColumn(false);
     setHasCompanyColumn(false);
     setTagColorByKey(new Map());
-    setMarkAsOptedIn(false);
+    setMarkAsOptedIn(true);
     setResult(null);
     if (fileInputRef.current) fileInputRef.current.value = '';
   }

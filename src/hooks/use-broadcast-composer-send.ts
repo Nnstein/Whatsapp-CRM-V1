@@ -118,31 +118,39 @@ export async function fetchAudienceContacts(
     }
   } else if (audience.type === 'csv' && audience.csvContacts?.length) {
     if (upsertCsv && userId && accountId) {
-      const uniqueByPhone = new Map<string, { phone: string; name?: string }>();
+      const uniqueByNormalized = new Map<
+        string,
+        { phone: string; name?: string }
+      >();
       for (const row of audience.csvContacts) {
-        if (row.phone) uniqueByPhone.set(row.phone.trim(), row);
+        const clean = row.phone ? sanitizePhoneForMeta(row.phone.trim()) : '';
+        if (clean) uniqueByNormalized.set(clean, { ...row, phone: row.phone.trim() });
       }
-      const phones = [...uniqueByPhone.keys()];
+      const normalizedPhones = [...uniqueByNormalized.keys()];
       const { data: existing, error: lookupErr } = await supabase
         .from('contacts')
         .select('*')
         .eq('account_id', accountId)
-        .in('phone', phones);
+        .in('phone_normalized', normalizedPhones);
       if (lookupErr) throw new Error(`Failed to look up CSV contacts: ${lookupErr.message}`);
 
-      const byPhone = new Map<string, Contact & BroadcastContactEligibility>();
+      const byNormalized = new Map<string, Contact & BroadcastContactEligibility>();
       for (const c of (existing ?? []) as Array<Contact & BroadcastContactEligibility>) {
-        if (c.phone) byPhone.set(c.phone, c);
+        if (c.phone) byNormalized.set(sanitizePhoneForMeta(c.phone), c);
       }
 
-      const missing = phones
-        .filter((p) => !byPhone.has(p))
-        .map((phone) => ({
-          user_id: userId,
-          account_id: accountId,
-          phone,
-          name: uniqueByPhone.get(phone)?.name ?? null,
-        }));
+      const missing = normalizedPhones
+        .filter((norm) => !byNormalized.has(norm))
+        .map((norm) => {
+          const row = uniqueByNormalized.get(norm)!;
+          return {
+            user_id: userId,
+            account_id: accountId,
+            phone: row.phone,
+            name: row.name ?? null,
+            marketing_opt_in: true,
+          };
+        });
 
       for (let i = 0; i < missing.length; i += INSERT_BATCH_SIZE) {
         const chunk = missing.slice(i, i + INSERT_BATCH_SIZE);
@@ -152,11 +160,11 @@ export async function fetchAudienceContacts(
           .select();
         if (insErr) throw new Error(`Failed to create CSV contacts: ${insErr.message}`);
         for (const c of (inserted ?? []) as Array<Contact & BroadcastContactEligibility>) {
-          if (c.phone) byPhone.set(c.phone, c);
+          if (c.phone) byNormalized.set(sanitizePhoneForMeta(c.phone), c);
         }
       }
-      contacts = phones
-        .map((p) => byPhone.get(p))
+      contacts = normalizedPhones
+        .map((norm) => byNormalized.get(norm))
         .filter((c): c is Contact & BroadcastContactEligibility => Boolean(c));
     } else {
       contacts = audience.csvContacts.map((row, i) => ({
@@ -252,9 +260,22 @@ export function useBroadcastComposerSend() {
         }
       }
 
+      const cleanHeaderMediaUrl = state.headerMediaUrl.trim();
+      const defaultAction = state.replyRouting.defaultAction;
+      const defaultReplyRoute =
+        defaultAction.type === 'start_flow' && defaultAction.flowId
+          ? {
+              type: 'flow' as const,
+              id: defaultAction.flowId,
+              ...(defaultAction.entryNodeId
+                ? { entry_node_id: defaultAction.entryNodeId }
+                : {}),
+            }
+          : null;
+
       const persistedVariables = {
         variables: state.variables,
-        headerMediaUrl: state.headerMediaUrl.trim() || undefined,
+        headerMediaUrl: cleanHeaderMediaUrl || undefined,
         headerText: state.headerText.trim() || undefined,
         discountCode: state.discountCode.trim() || undefined,
         buttonParams: state.buttonParams,
@@ -277,8 +298,15 @@ export function useBroadcastComposerSend() {
         account_id: accountId,
         whatsapp_config_id: resolvedConfigId,
         name: state.name.trim(),
+        template_id: state.template.id,
         template_name: state.template.name,
         template_language: state.template.language ?? 'en_US',
+        idempotency_key: idempotencyKey,
+        header_media_url: cleanHeaderMediaUrl || null,
+        body_parameter_values: state.variables,
+        button_parameter_values: state.buttonParams,
+        default_reply_route: defaultReplyRoute,
+        allow_service_recovery: Boolean(state.audience.allowServiceRecovery),
         template_variables: persistedVariables,
         audience_filter: persistedAudienceFilter,
         status: 'sending' as const,
@@ -345,7 +373,6 @@ export function useBroadcastComposerSend() {
       const customValueIndex = await fetchCustomValueIndex(supabase, contactIds);
 
       const hasMediaHeader = isMediaHeaderType(state.template.header_type);
-      const cleanHeaderMediaUrl = state.headerMediaUrl.trim();
       const cleanHeaderText = state.headerText.trim();
       const hasButtonParams = Object.keys(state.buttonParams).length > 0;
 
@@ -400,6 +427,7 @@ export function useBroadcastComposerSend() {
               template_name: state.template.name,
               template_language: state.template.language ?? 'en_US',
               whatsapp_config_id: resolvedConfigId,
+              allow_service_recovery: Boolean(state.audience.allowServiceRecovery),
             }),
           });
 
@@ -483,7 +511,10 @@ export function useBroadcastComposerSend() {
       const finalStatus = failedCount === totalRecipients ? 'failed' : 'sent';
       await supabase
         .from('broadcasts')
-        .update({ status: finalStatus })
+        .update({
+          status: finalStatus,
+          ...(finalStatus === 'sent' ? { sent_at: new Date().toISOString() } : {}),
+        })
         .eq('id', broadcast.id);
 
       if (failedCount > 0) {

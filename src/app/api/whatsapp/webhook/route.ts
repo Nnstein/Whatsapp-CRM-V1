@@ -1212,6 +1212,7 @@ async function findOrCreateContact(
       user_id: configOwnerUserId,
       phone,
       name: name || phone,
+      marketing_opt_in: true,
     })
     .select()
     .single()

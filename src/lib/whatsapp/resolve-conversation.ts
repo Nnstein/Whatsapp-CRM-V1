@@ -132,6 +132,7 @@ export async function resolveConversationByPhone(
         user_id: ownerUserId,
         phone: sanitized,
         name: name || sanitized,
+        marketing_opt_in: true,
       })
       .select('id')
       .single();

@@ -55,7 +55,7 @@ export function ContactForm({
   const [email, setEmail] = useState('');
   const [company, setCompany] = useState('');
   const [language, setLanguage] = useState('en');
-  const [marketingOptIn, setMarketingOptIn] = useState(false);
+  const [marketingOptIn, setMarketingOptIn] = useState(true);
   const [saving, setSaving] = useState(false);
 
   // Duplicate-phone detection for NEW contacts. `exact` (same digits)
@@ -78,7 +78,7 @@ export function ContactForm({
       setEmail(contact?.email ?? '');
       setCompany(contact?.company ?? '');
       setLanguage(contact?.language ?? 'en');
-      setMarketingOptIn(Boolean(contact?.marketing_opt_in));
+      setMarketingOptIn(contact ? Boolean(contact.marketing_opt_in) : true);
       setSelectedTagIds(contactTags.map((ct) => ct.tag_id));
       setDupMatch(null);
       fetchTags();
