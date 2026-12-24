@@ -247,7 +247,7 @@ export default function BroadcastDetailPage() {
               .maybeSingle(),
             supabase
               .from('broadcast_recipients')
-              .select('*, contact:contacts(*)')
+              .select('*, contact:contacts!broadcast_recipients_contact_id_fkey(*)')
               .eq('broadcast_id', broadcastId)
               .order('created_at', { ascending: false }),
             supabase.from('flows').select('id, name'),

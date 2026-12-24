@@ -455,11 +455,15 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
       setProgress(30);
       const { data: recipients, error: recipientsFetchError } = await supabase
         .from('broadcast_recipients')
-        .select('*, contact:contacts(*)')
+        .select('*, contact:contacts!broadcast_recipients_contact_id_fkey(*)')
         .eq('broadcast_id', broadcast.id);
 
       if (recipientsFetchError || !recipients) {
-        throw new Error('Failed to fetch broadcast recipients');
+        throw new Error(
+          recipientsFetchError?.message
+            ? `Failed to fetch broadcast recipients: ${recipientsFetchError.message}`
+            : 'Failed to fetch broadcast recipients',
+        );
       }
 
       // One bulk fetch of custom values for every contact in this
