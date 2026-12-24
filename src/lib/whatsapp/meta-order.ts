@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { fetchMetaCatalogProductsByRetailerIds } from './meta-api'
 
 export interface MetaOrderItem {
   product_retailer_id: string
@@ -290,7 +291,95 @@ export async function resolveMetaOrderProducts(
   return Array.from(byId.values())
 }
 
-/** Resolve product names inside the source catalog (with legacy fallbacks), then atomically mirror the open cart. */
+/**
+ * Merge product names/thumbnails fetched directly from Meta Commerce Catalog
+ * into order items that weren't matched in local `catalog_products`.
+ */
+export function mergeMetaCatalogProducts(
+  order: MetaOrderData,
+  metaProducts: Array<{
+    retailer_id?: string | null
+    name?: string | null
+    image_url?: string | null
+  }>,
+): MetaOrderData {
+  const byRetailerId = new Map<
+    string,
+    { name?: string | null; image_url?: string | null }
+  >()
+  for (const product of metaProducts) {
+    const retailerId = typeof product.retailer_id === 'string' ? product.retailer_id.trim() : ''
+    if (!retailerId) continue
+    byRetailerId.set(retailerId, {
+      name: product.name,
+      image_url: product.image_url,
+    })
+  }
+
+  return {
+    ...order,
+    product_items: order.product_items.map((item) => {
+      const match = byRetailerId.get(item.product_retailer_id)
+      if (!match) return item
+      const isUnresolvedName = !item.product_id && item.product_name === item.product_retailer_id
+      const name =
+        isUnresolvedName && typeof match.name === 'string' && match.name.trim()
+          ? match.name.trim()
+          : item.product_name
+      const imageUrl =
+        item.image_url ||
+        (typeof match.image_url === 'string' && match.image_url.trim()
+          ? match.image_url.trim()
+          : null)
+      return {
+        ...item,
+        product_name: name,
+        ...(imageUrl ? { image_url: imageUrl } : {}),
+      }
+    }),
+  }
+}
+
+/**
+ * Best-effort live lookup from Meta Commerce Catalog for any order items whose
+ * `product_retailer_id` is still unresolved after local DB matching.
+ */
+export async function resolveUnresolvedOrderFromMeta(
+  order: MetaOrderData,
+  accessToken?: string | null,
+): Promise<MetaOrderData> {
+  const unresolvedIds = [
+    ...new Set(
+      order.product_items
+        .filter((item) => !item.product_id && item.product_name === item.product_retailer_id)
+        .map((item) => item.product_retailer_id),
+    ),
+  ]
+  if (unresolvedIds.length === 0 || !accessToken || !order.catalog_id) {
+    return order
+  }
+
+  try {
+    const metaProducts = await fetchMetaCatalogProductsByRetailerIds({
+      catalogId: order.catalog_id,
+      accessToken,
+      retailerIds: unresolvedIds,
+    })
+    return mergeMetaCatalogProducts(order, metaProducts)
+  } catch (err) {
+    console.warn(
+      '[meta-order] Meta catalog fallback failed for catalog',
+      order.catalog_id,
+      'retailerIds:',
+      unresolvedIds,
+      '—',
+      err instanceof Error ? err.message : err,
+    )
+    return order
+  }
+}
+
+/** Resolve product names inside the source catalog (with legacy + live Meta fallbacks), then atomically mirror the open cart. */
 export async function syncMetaOrderCart(
   db: SupabaseClient,
   args: {
@@ -299,6 +388,7 @@ export async function syncMetaOrderCart(
     conversationId: string
     metaMessageId: string
     order: MetaOrderData
+    accessToken?: string
   },
 ): Promise<MetaOrderData> {
   const retailerIds = [...new Set(args.order.product_items.map((item) => item.product_retailer_id))]
@@ -308,7 +398,29 @@ export async function syncMetaOrderCart(
     retailerIds,
   })
 
-  const order = enrichMetaOrder(args.order, rows)
-  await persistMetaOrderCart(db, { ...args, order })
+  let order = enrichMetaOrder(args.order, rows)
+
+  const stillUnresolved = order.product_items.filter(
+    (item) => !item.product_id && item.product_name === item.product_retailer_id,
+  )
+  if (stillUnresolved.length > 0) {
+    if (args.accessToken) {
+      order = await resolveUnresolvedOrderFromMeta(order, args.accessToken)
+    } else {
+      console.warn(
+        '[meta-order] unresolved retailer IDs without accessToken for catalog',
+        order.catalog_id,
+        stillUnresolved.map((i) => i.product_retailer_id),
+      )
+    }
+  }
+
+  await persistMetaOrderCart(db, {
+    accountId: args.accountId,
+    contactId: args.contactId,
+    conversationId: args.conversationId,
+    metaMessageId: args.metaMessageId,
+    order,
+  })
   return order
 }

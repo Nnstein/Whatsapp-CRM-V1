@@ -1,6 +1,13 @@
 import { NextResponse } from 'next/server';
 import { getCurrentAccount, toErrorResponse } from '@/lib/auth/account';
-import { enrichMetaOrder, resolveMetaOrderProducts } from '@/lib/whatsapp/meta-order';
+import { supabaseAdmin } from '@/lib/flows/admin-client';
+import { decrypt } from '@/lib/whatsapp/encryption';
+import {
+  enrichMetaOrder,
+  resolveMetaOrderProducts,
+  resolveUnresolvedOrderFromMeta,
+  type MetaOrderData,
+} from '@/lib/whatsapp/meta-order';
 
 function bad(msg: string) {
   return NextResponse.json({ error: msg }, { status: 400 });
@@ -46,46 +53,97 @@ export async function GET(request: Request) {
       return NextResponse.json({ error: 'No open cart' }, { status: 404 });
     }
 
-    // Retroactively resolve raw retailer IDs (e.g. UUIDs) on already-saved open carts.
+    // Retroactively resolve raw retailer IDs (e.g. UUIDs) and attach thumbnails on already-saved open carts.
     const items = Array.isArray(cart.items) ? cart.items : [];
-    const unresolvedIds = items
-      .filter(
-        (item) =>
-          item.product_retailer_id &&
-          (!item.product_id || item.product_name === item.product_retailer_id),
-      )
-      .map((item) => item.product_retailer_id as string);
+    const lookupIds = items
+      .map((item) => item.product_retailer_id || item.product_id)
+      .filter((id): id is string => Boolean(id));
 
-    if (unresolvedIds.length > 0) {
+    if (lookupIds.length > 0) {
       try {
         const products = await resolveMetaOrderProducts(supabase, {
           accountId,
           catalogId: cart.meta_catalog_id,
-          retailerIds: unresolvedIds,
+          retailerIds: lookupIds,
         });
+
+        let orderSnapshot: MetaOrderData = {
+          catalog_id: cart.meta_catalog_id || '',
+          currency: items[0]?.currency || 'SAR',
+          total: 0,
+          product_items: items.map((item) => ({
+            product_retailer_id: item.product_retailer_id || item.product_id || '',
+            product_id: item.product_id,
+            product_name: item.product_name,
+            quantity: item.quantity,
+            item_price: Number(item.product_price) || 0,
+            currency: item.currency || 'SAR',
+          })),
+        };
+
         if (products.length > 0) {
-          const enriched = enrichMetaOrder(
-            {
-              catalog_id: cart.meta_catalog_id || '',
-              currency: items[0]?.currency || 'SAR',
-              total: 0,
-              product_items: items.map((item) => ({
-                product_retailer_id: item.product_retailer_id || '',
-                product_id: item.product_id,
-                product_name: item.product_name,
-                quantity: item.quantity,
-                item_price: Number(item.product_price) || 0,
-                currency: item.currency || 'SAR',
-              })),
-            },
-            products,
-          );
-          cart.items = items.map((item, idx) => ({
-            ...item,
-            product_id: enriched.product_items[idx]?.product_id ?? item.product_id,
-            product_name: enriched.product_items[idx]?.product_name ?? item.product_name,
-          }));
+          orderSnapshot = enrichMetaOrder(orderSnapshot, products);
         }
+
+        const stillUnresolved = orderSnapshot.product_items.some(
+          (i) => !i.product_id && i.product_retailer_id && i.product_name === i.product_retailer_id,
+        );
+
+        if (stillUnresolved && cart.meta_catalog_id) {
+          const admin = supabaseAdmin();
+          const { data: configs } = await admin
+            .from('whatsapp_config')
+            .select('access_token, meta_catalog_id, is_default')
+            .eq('account_id', accountId)
+            .order('is_default', { ascending: false });
+          const cfg =
+            configs?.find((c) => c.meta_catalog_id === cart.meta_catalog_id) ??
+            configs?.[0];
+          if (cfg?.access_token) {
+            try {
+              const token = decrypt(cfg.access_token);
+              orderSnapshot = await resolveUnresolvedOrderFromMeta(orderSnapshot, token);
+            } catch (decErr) {
+              console.warn('[carts GET] could not decrypt access token for Meta fallback:', decErr);
+            }
+          }
+        }
+
+        const updatedItems = items.map((item, idx) => {
+          const enriched = orderSnapshot.product_items[idx];
+          return {
+            ...item,
+            product_id: enriched?.product_id ?? item.product_id,
+            product_name: enriched?.product_name ?? item.product_name,
+            image_url: enriched?.image_url ?? null,
+          };
+        });
+
+        // Best-effort persist newly resolved product names back onto whatsapp_cart_items.
+        const admin = supabaseAdmin();
+        for (let idx = 0; idx < items.length; idx++) {
+          const before = items[idx];
+          const after = updatedItems[idx];
+          const nameChanged =
+            before.product_retailer_id &&
+            before.product_name === before.product_retailer_id &&
+            after.product_name !== before.product_name;
+          const idChanged = !before.product_id && Boolean(after.product_id);
+          if (nameChanged || idChanged) {
+            void admin
+              .from('whatsapp_cart_items')
+              .update({
+                product_name: after.product_name,
+                ...(after.product_id ? { product_id: after.product_id } : {}),
+              })
+              .eq('id', before.id)
+              .then(({ error: updErr }) => {
+                if (updErr) console.warn('[carts GET] failed to persist resolved item name:', updErr.message);
+              });
+          }
+        }
+
+        cart.items = updatedItems;
       } catch (resolveErr) {
         console.warn('[carts GET] retroactive product-name resolution failed:', resolveErr);
       }

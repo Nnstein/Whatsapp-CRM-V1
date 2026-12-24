@@ -1379,6 +1379,47 @@ export async function listMetaCatalogProducts(args: {
 }
 
 /**
+ * Look up specific products from a Meta Commerce Catalog by `retailer_id`
+ * without paginating the entire catalog. Used as a live fallback when an
+ * inbound WhatsApp order references products missing from local storage.
+ */
+export async function fetchMetaCatalogProductsByRetailerIds(args: {
+  catalogId: string
+  accessToken: string
+  retailerIds: string[]
+}): Promise<MetaCatalogProduct[]> {
+  const uniqueIds = [...new Set(args.retailerIds.map((id) => id.trim()).filter(Boolean))]
+  if (uniqueIds.length === 0) return []
+
+  const runLookup = async (operator: 'is_any' | 'in') => {
+    const params = new URLSearchParams({
+      fields: 'id,retailer_id,name,image_url,price,currency',
+      limit: '100',
+      filter: JSON.stringify({ retailer_id: { [operator]: uniqueIds } }),
+    })
+    return fetch(
+      `${META_API_BASE}/${encodeURIComponent(args.catalogId)}/products?${params}`,
+      {
+        headers: { Authorization: `Bearer ${args.accessToken}` },
+        signal: AbortSignal.timeout(8_000),
+      },
+    )
+  }
+
+  let response = await runLookup('is_any')
+  if (response.status === 400) {
+    // Some catalog edges accept `in` instead of `is_any`.
+    response = await runLookup('in')
+  }
+  if (!response.ok) {
+    await throwMetaError(response, `Meta Catalog lookup error: ${response.status}`)
+  }
+
+  const page = (await response.json()) as { data?: MetaCatalogProduct[] }
+  return Array.isArray(page.data) ? page.data : []
+}
+
+/**
  * Convert a major-unit price into Meta Commerce integer minor units using the
  * ISO-4217 exponent of the given currency (e.g. USD: 100, KWD: 1000, JPY: 1).
  */

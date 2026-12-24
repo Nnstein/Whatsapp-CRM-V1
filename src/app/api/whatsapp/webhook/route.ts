@@ -671,6 +671,7 @@ async function processMessage(
         conversationId: conversation.id,
         metaMessageId: message.id,
         order: orderData,
+        accessToken,
       })
     } catch (error) {
       console.error('[webhook] native order cart sync failed:', error)

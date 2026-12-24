@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi, afterEach } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
+import * as metaApi from './meta-api'
 import {
   enrichMetaOrder,
   formatMetaOrderPreview,
@@ -357,5 +358,120 @@ describe('syncMetaOrderCart', () => {
     })
 
     expect(inCols).not.toContain('id')
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('falls back to live Meta catalog lookup when local catalog_products misses', async () => {
+    const missingUuid = '732f559c-fd32-4897-83bf-b450afab37e1'
+    const order = parseMetaOrder({
+      catalog_id: 'catalog-1',
+      product_items: [
+        {
+          product_retailer_id: missingUuid,
+          quantity: 1,
+          item_price: 11.75,
+          currency: 'KWD',
+        },
+      ],
+    })!
+
+    const from = vi.fn().mockImplementation(() => ({
+      select: () => {
+        const chain: {
+          eq: () => typeof chain
+          in: () => Promise<{ data: unknown[]; error: null }>
+        } = {
+          eq: () => chain,
+          in: async () => ({ data: [], error: null }),
+        }
+        return chain
+      },
+    }))
+    const rpc = vi.fn().mockResolvedValue({ data: 'cart-1', error: null })
+    const metaSpy = vi
+      .spyOn(metaApi, 'fetchMetaCatalogProductsByRetailerIds')
+      .mockResolvedValueOnce([
+        {
+          id: 'meta-item-1',
+          retailer_id: missingUuid,
+          name: 'Mineral Pressed Powder',
+          image_url: 'https://scontent.whatsapp.net/powder.jpg',
+        },
+      ])
+
+    const db = { from, rpc } as unknown as SupabaseClient
+    const enriched = await syncMetaOrderCart(db, {
+      accountId: 'account-1',
+      contactId: 'contact-1',
+      conversationId: 'conversation-1',
+      metaMessageId: 'wamid.4',
+      order,
+      accessToken: 'live-meta-token',
+    })
+
+    expect(metaSpy).toHaveBeenCalledWith({
+      catalogId: 'catalog-1',
+      accessToken: 'live-meta-token',
+      retailerIds: [missingUuid],
+    })
+    expect(enriched.product_items[0]).toMatchObject({
+      product_retailer_id: missingUuid,
+      product_name: 'Mineral Pressed Powder',
+      image_url: 'https://scontent.whatsapp.net/powder.jpg',
+    })
+    expect(rpc).toHaveBeenCalledWith(
+      'sync_meta_order_cart',
+      expect.objectContaining({ p_order: enriched }),
+    )
+  })
+
+  it('preserves raw retailer IDs and warns when Meta catalog fallback fails', async () => {
+    const missingUuid = 'a045d75e-e580-4d79-9171-b57b7d8d37cd'
+    const order = parseMetaOrder({
+      catalog_id: 'catalog-1',
+      product_items: [
+        {
+          product_retailer_id: missingUuid,
+          quantity: 1,
+          item_price: 7.75,
+          currency: 'KWD',
+        },
+      ],
+    })!
+
+    const from = vi.fn().mockImplementation(() => ({
+      select: () => {
+        const chain: {
+          eq: () => typeof chain
+          in: () => Promise<{ data: unknown[]; error: null }>
+        } = {
+          eq: () => chain,
+          in: async () => ({ data: [], error: null }),
+        }
+        return chain
+      },
+    }))
+    const rpc = vi.fn().mockResolvedValue({ data: 'cart-1', error: null })
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.spyOn(metaApi, 'fetchMetaCatalogProductsByRetailerIds').mockRejectedValueOnce(
+      new Error('Unsupported get request (code 100 / subcode 33)'),
+    )
+
+    const db = { from, rpc } as unknown as SupabaseClient
+    const result = await syncMetaOrderCart(db, {
+      accountId: 'account-1',
+      contactId: 'contact-1',
+      conversationId: 'conversation-1',
+      metaMessageId: 'wamid.5',
+      order,
+      accessToken: 'live-meta-token',
+    })
+
+    expect(result.product_items[0].product_name).toBe(missingUuid)
+    expect(warnSpy).toHaveBeenCalled()
+    expect(rpc).toHaveBeenCalledOnce()
   })
 })

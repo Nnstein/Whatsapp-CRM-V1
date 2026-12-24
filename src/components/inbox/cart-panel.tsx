@@ -36,6 +36,7 @@ export interface CartItem {
   quantity: number;
   product_retailer_id?: string | null;
   currency?: string | null;
+  image_url?: string | null;
 }
 
 export interface CartData {
@@ -280,13 +281,21 @@ export function CartPanel({ contactId, conversationId }: CartPanelProps) {
           </div>
         ) : (
           <div className="rounded-lg bg-muted/60 p-2.5 space-y-2 border border-border">
-            <div className="space-y-1.5 divide-y divide-border/40">
+            <div className="max-h-56 overflow-y-auto pr-0.5 space-y-2 divide-y divide-border/40">
               {items.map((item) => (
                 <div
                   key={item.id}
-                  className="pt-1.5 first:pt-0 flex items-center justify-between text-xs"
+                  className="pt-1.5 first:pt-0 flex items-center justify-between gap-2 text-xs"
                 >
-                  <div className="min-w-0 flex-1 pr-2">
+                  {item.image_url && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={item.image_url}
+                      alt={item.product_name}
+                      className="h-8 w-8 shrink-0 rounded object-cover bg-background/60"
+                    />
+                  )}
+                  <div className="min-w-0 flex-1 pr-1">
                     <p className="font-medium text-foreground truncate">
                       {item.product_name}
                       {item.variant_label && (
