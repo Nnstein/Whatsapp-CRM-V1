@@ -74,6 +74,10 @@ export interface BroadcastComposerState {
   audience: BroadcastAudienceConfig;
   replyRouting: BroadcastReplyRoutingConfig;
   whatsappConfigId: string;
+  /** Auto-retry recipients that fail with Meta error 131049. */
+  autoRetry131049?: boolean;
+  /** Auto-retry window in days (1–7). */
+  autoRetryDays?: number;
 }
 
 export type TemplateSlotKind =

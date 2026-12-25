@@ -24,6 +24,7 @@ import {
   FileText,
   Loader2,
   Phone,
+  RefreshCw,
   Reply,
   Save,
   Send,
@@ -43,6 +44,8 @@ interface Step4PreviewConfirmProps {
   state: BroadcastComposerState;
   onNameChange: (name: string) => void;
   onWhatsappConfigIdChange: (id: string) => void;
+  onAutoRetryChange?: (enabled: boolean) => void;
+  onAutoRetryDaysChange?: (days: number) => void;
   consentSummary: ConsentSuppressionSummary | null;
   onJumpToStep: (step: number) => void;
   onSend: () => void;
@@ -70,6 +73,8 @@ export function Step4PreviewConfirm({
   state,
   onNameChange,
   onWhatsappConfigIdChange,
+  onAutoRetryChange,
+  onAutoRetryDaysChange,
   consentSummary,
   onJumpToStep,
   onSend,
@@ -352,6 +357,57 @@ export function Step4PreviewConfirm({
               </div>
             )}
           </div>
+
+          {/* Meta 131049 Auto-Retry Settings (Marketing templates only) */}
+          {(template.category ?? '').toLowerCase() === 'marketing' && (
+            <div className="space-y-3 rounded-xl border border-border bg-card/50 p-4">
+              <label className="flex cursor-pointer items-start gap-3">
+                <Checkbox
+                  checked={Boolean(state.autoRetry131049)}
+                  onCheckedChange={(checked) =>
+                    onAutoRetryChange?.(checked === true)
+                  }
+                  className="mt-0.5"
+                />
+                <div className="space-y-1">
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                    <RefreshCw className="h-3.5 w-3.5 text-primary" />
+                    Auto-retry Meta Error 131049 (Per-user marketing cap)
+                  </span>
+                  <p className="text-[11px] leading-relaxed text-muted-foreground">
+                    Automatically resend to recipients throttled by Meta using
+                    spaced backoff (24h → 36h → 48h). Stops on delivery, opt-out,
+                    or deadline. US (+1) numbers are excluded.
+                  </p>
+                </div>
+              </label>
+
+              {state.autoRetry131049 && (
+                <div className="flex flex-wrap items-center gap-2 pl-7">
+                  <span className="text-[11px] text-muted-foreground">
+                    Retry window:
+                  </span>
+                  {[1, 3, 5, 7].map((days) => {
+                    const active = (state.autoRetryDays ?? 3) === days;
+                    return (
+                      <button
+                        key={days}
+                        type="button"
+                        onClick={() => onAutoRetryDaysChange?.(days)}
+                        className={`rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          active
+                            ? 'border-primary bg-primary/10 text-primary'
+                            : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        {days} {days === 1 ? 'day' : 'days'}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Explicit Final Confirmation Checkbox */}
           <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-border bg-card/50 p-4">

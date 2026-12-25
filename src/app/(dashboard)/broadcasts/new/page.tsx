@@ -48,6 +48,8 @@ export default function NewBroadcastPage() {
       buttonRoutes: [],
     },
     whatsappConfigId: '',
+    autoRetry131049: true,
+    autoRetryDays: 3,
   });
 
   function handleSelectTemplate(nextTemplate: MessageTemplate) {
@@ -127,6 +129,21 @@ export default function NewBroadcastPage() {
         replyRouting: state.replyRouting,
       },
       status: 'draft',
+      auto_retry_131049:
+        state.template.category.toLowerCase() === 'marketing' &&
+        Boolean(state.autoRetry131049),
+      auto_retry_until:
+        state.template.category.toLowerCase() === 'marketing' &&
+        state.autoRetry131049
+          ? new Date(
+              Date.now() +
+                Math.min(7, Math.max(1, Math.round(state.autoRetryDays ?? 3))) *
+                  24 *
+                  60 *
+                  60 *
+                  1000,
+            ).toISOString()
+          : null,
       total_recipients: consentSummary?.eligibleCount ?? 0,
       sent_count: 0,
       delivered_count: 0,
@@ -277,6 +294,12 @@ export default function NewBroadcastPage() {
               onNameChange={(name) => setState((prev) => ({ ...prev, name }))}
               onWhatsappConfigIdChange={(whatsappConfigId) =>
                 setState((prev) => ({ ...prev, whatsappConfigId }))
+              }
+              onAutoRetryChange={(autoRetry131049) =>
+                setState((prev) => ({ ...prev, autoRetry131049 }))
+              }
+              onAutoRetryDaysChange={(autoRetryDays) =>
+                setState((prev) => ({ ...prev, autoRetryDays }))
               }
               consentSummary={consentSummary}
               onJumpToStep={(step) => setCurrentStep(step)}

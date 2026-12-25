@@ -40,6 +40,7 @@ import {
   Image as ImageIcon,
   Loader2,
   MessageCircle,
+  RefreshCw,
   Reply,
   Send,
   Trash2,
@@ -199,6 +200,8 @@ export default function BroadcastDetailPage() {
   );
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [autoRetryDays, setAutoRetryDays] = useState(3);
+  const [updatingAutoRetry, setUpdatingAutoRetry] = useState(false);
   const [senderProfile, setSenderProfile] = useState<{
     full_name: string | null;
     email: string | null;
@@ -446,6 +449,64 @@ export default function BroadcastDetailPage() {
     { label: 'Replied', value: broadcast.replied_count, color: 'bg-indigo-500' },
   ];
 
+  const cap131049Count = recipients.filter(
+    (r) =>
+      r.status === 'failed' &&
+      (r.failure_code ?? r.error_code) === '131049',
+  ).length;
+  const scheduledRetryCount = recipients.filter((r) =>
+    Boolean(r.next_retry_at),
+  ).length;
+
+  async function handleToggleAutoRetry(enabled: boolean) {
+    setUpdatingAutoRetry(true);
+    try {
+      const res = await fetch(`/api/broadcasts/${broadcastId}/auto-retry`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(
+          enabled ? { enabled: true, days: autoRetryDays } : { enabled: false },
+        ),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to update auto-retry');
+      }
+      setBroadcast((prev) =>
+        prev
+          ? {
+              ...prev,
+              auto_retry_131049: Boolean(data.auto_retry_131049),
+              auto_retry_until: data.auto_retry_until ?? null,
+            }
+          : prev,
+      );
+      if (enabled) {
+        toast.success(
+          data.scheduledCount > 0
+            ? `Auto-retry enabled — ${data.scheduledCount} recipient(s) scheduled.`
+            : 'Auto-retry enabled for future 131049 failures.',
+        );
+      } else {
+        toast.success('Auto-retry disabled.');
+      }
+      // Refresh recipient schedule timestamps immediately.
+      const supabase = createClient();
+      const { data: refreshed } = await supabase
+        .from('broadcast_recipients')
+        .select('*, contact:contacts!broadcast_recipients_contact_id_fkey(*)')
+        .eq('broadcast_id', broadcastId)
+        .order('created_at', { ascending: false });
+      if (refreshed) setRecipients(refreshed as ExtendedRecipient[]);
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : 'Failed to update auto-retry',
+      );
+    } finally {
+      setUpdatingAutoRetry(false);
+    }
+  }
+
   const routing = persistedMeta.replyRouting;
 
   return (
@@ -586,6 +647,96 @@ export default function BroadcastDetailPage() {
       </div>
 
       <FunnelChart steps={funnelSteps} />
+
+      {(Boolean(broadcast.auto_retry_131049) || cap131049Count > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/5 p-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+              <RefreshCw className="h-4 w-4 text-amber-400" />
+              Meta Error 131049 Auto-Retry
+              {broadcast.auto_retry_131049 ? (
+                <span className="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-400">
+                  Active
+                </span>
+              ) : (
+                <span className="rounded-full border border-border bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                  Off
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {broadcast.auto_retry_131049 ? (
+                <>
+                  {scheduledRetryCount > 0
+                    ? `${scheduledRetryCount} recipient(s) queued with spaced backoff (24h → 36h → 48h). `
+                    : 'Any recipient throttled by Meta error 131049 will be queued automatically. '}
+                  {broadcast.auto_retry_until && (
+                    <>
+                      Window ends{' '}
+                      <strong className="text-foreground">
+                        {new Date(broadcast.auto_retry_until).toLocaleString()}
+                      </strong>
+                      .
+                    </>
+                  )}
+                </>
+              ) : (
+                <>
+                  {cap131049Count} recipient(s) were blocked by Meta&apos;s per-user
+                  marketing cap (131049). Enable auto-retry to resend with safe
+                  24h → 36h → 48h spacing (excludes opted-out and US +1 numbers).
+                </>
+              )}
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {broadcast.auto_retry_131049 ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={updatingAutoRetry}
+                onClick={() => void handleToggleAutoRetry(false)}
+                className="border-border"
+              >
+                {updatingAutoRetry && (
+                  <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                )}
+                Disable Auto-Retry
+              </Button>
+            ) : (
+              <>
+                <div className="flex items-center gap-1 rounded-md border border-border bg-background p-0.5">
+                  {[1, 3, 5, 7].map((days) => (
+                    <button
+                      key={days}
+                      type="button"
+                      onClick={() => setAutoRetryDays(days)}
+                      className={`rounded px-2 py-1 text-[11px] font-medium transition-colors ${
+                        autoRetryDays === days
+                          ? 'bg-primary text-primary-foreground'
+                          : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      {days}d
+                    </button>
+                  ))}
+                </div>
+                <Button
+                  size="sm"
+                  disabled={updatingAutoRetry}
+                  onClick={() => void handleToggleAutoRetry(true)}
+                >
+                  {updatingAutoRetry && (
+                    <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
+                  )}
+                  Enable Auto-Retry
+                </Button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* 2. Selected template & submitted parameters + Reply-routing configuration */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -1035,6 +1186,21 @@ export default function BroadcastDetailPage() {
                         <span className="break-words">
                           {recipient.error_message ?? '-'}
                         </span>
+                        {(recipient.failure_code ?? recipient.error_code) ===
+                          '131049' && (
+                          <p className="mt-0.5 text-[10px] text-amber-400/90">
+                            Meta per-user marketing cap
+                            {recipient.retry_count && recipient.retry_count > 0
+                              ? ` · Retried ${recipient.retry_count}×`
+                              : ''}
+                          </p>
+                        )}
+                        {recipient.next_retry_at && (
+                          <p className="mt-0.5 text-[10px] text-muted-foreground">
+                            Next auto-retry:{' '}
+                            {new Date(recipient.next_retry_at).toLocaleString()}
+                          </p>
+                        )}
                       </TableCell>
                     </TableRow>
                   );

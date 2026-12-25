@@ -20,6 +20,7 @@ import { detectLanguageFromText } from '@/lib/i18n/language-detector'
 import { loadAiConfig } from '@/lib/ai/config'
 import { dispatchWebhookEvent } from '@/lib/webhooks/deliver'
 import { updateAgentHandoffDeliveryStatus } from '@/lib/handoff/agent-notification'
+import { shouldSchedule131049Retry } from '@/lib/whatsapp/broadcast-retry'
 import { claimInboundMessage } from '@/lib/whatsapp/inbound-receipts'
 import {
   recordBroadcastReply,
@@ -442,7 +443,9 @@ async function handleStatusUpdate(status: {
 
   const { data: recipient, error: recFetchErr } = await supabaseAdmin()
     .from('broadcast_recipients')
-    .select('id, status')
+    .select(
+      'id, status, broadcast_id, retry_count, broadcasts!broadcast_recipients_broadcast_id_fkey(auto_retry_131049, auto_retry_until)',
+    )
     .eq('whatsapp_message_id', status.id)
     .maybeSingle()
 
@@ -456,11 +459,33 @@ async function handleStatusUpdate(status: {
   ) {
     const update: Record<string, unknown> = { status: status.status }
     if (status.status === 'sent' && !('sent_at' in update)) update.sent_at = tsIso
-    if (status.status === 'delivered') update.delivered_at = tsIso
-    if (status.status === 'read') update.read_at = tsIso
+    if (status.status === 'delivered') {
+      update.delivered_at = tsIso
+      update.next_retry_at = null
+      update.retry_claimed_at = null
+    }
+    if (status.status === 'read') {
+      update.read_at = tsIso
+      update.next_retry_at = null
+      update.retry_claimed_at = null
+    }
     if (status.status === 'failed') {
       if (failureCode) update.failure_code = failureCode
       if (failureMessage) update.error_message = failureMessage
+      const rel = recipient.broadcasts as
+        | { auto_retry_131049?: boolean | null; auto_retry_until?: string | null }
+        | Array<{ auto_retry_131049?: boolean | null; auto_retry_until?: string | null }>
+        | null
+        | undefined
+      const parentBroadcast = Array.isArray(rel) ? rel[0] : rel
+      update.next_retry_at = shouldSchedule131049Retry({
+        failureCode,
+        autoRetryEnabled: Boolean(parentBroadcast?.auto_retry_131049),
+        autoRetryUntil: parentBroadcast?.auto_retry_until ?? null,
+        retryCount: (recipient.retry_count as number | null) ?? 0,
+        recipientPhone: status.recipient_id,
+      })
+      update.retry_claimed_at = null
     }
 
     const { error: recUpdateErr } = await supabaseAdmin()

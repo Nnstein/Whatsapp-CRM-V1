@@ -293,6 +293,18 @@ export function useBroadcastComposerSend() {
         replyRouting: state.replyRouting,
       };
 
+      const isMarketingTemplate =
+        (state.template.category ?? '').toLowerCase() === 'marketing';
+      const autoRetryEnabled =
+        isMarketingTemplate && Boolean(state.autoRetry131049);
+      const clampedRetryDays = Math.min(
+        7,
+        Math.max(1, Math.round(state.autoRetryDays ?? 3)),
+      );
+      const autoRetryUntil = autoRetryEnabled
+        ? new Date(Date.now() + clampedRetryDays * 24 * 60 * 60 * 1000).toISOString()
+        : null;
+
       const baseRow = {
         user_id: user.id,
         account_id: accountId,
@@ -307,6 +319,8 @@ export function useBroadcastComposerSend() {
         button_parameter_values: state.buttonParams,
         default_reply_route: defaultReplyRoute,
         allow_service_recovery: Boolean(state.audience.allowServiceRecovery),
+        auto_retry_131049: autoRetryEnabled,
+        auto_retry_until: autoRetryUntil,
         template_variables: persistedVariables,
         audience_filter: persistedAudienceFilter,
         status: 'sending' as const,

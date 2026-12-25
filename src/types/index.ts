@@ -474,6 +474,10 @@ export interface Broadcast {
   default_reply_route?: Record<string, unknown>;
   reply_attribution_window_hours?: number;
   allow_service_recovery?: boolean;
+  /** Automatically retry recipients that fail with Meta error 131049. */
+  auto_retry_131049?: boolean;
+  /** Stop scheduling/executing 131049 auto-retries after this timestamp. */
+  auto_retry_until?: string | null;
   status: BroadcastStatus;
   total_recipients: number;
   sent_count: number;
@@ -500,6 +504,12 @@ export interface BroadcastRecipient {
   replied_at?: string;
   error_message?: string;
   failure_code?: string;
+  /** Number of automated 131049 retry attempts already sent. */
+  retry_count?: number;
+  /** Next scheduled automated retry time (ISO string), if queued. */
+  next_retry_at?: string | null;
+  /** Timestamp of the most recent automated retry attempt. */
+  last_retry_at?: string | null;
   selected_reply_route?: Record<string, unknown>;
   response_flow_id?: string;
   response_automation_id?: string;
