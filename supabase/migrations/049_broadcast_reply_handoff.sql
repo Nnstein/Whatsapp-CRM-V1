@@ -10,7 +10,7 @@ ALTER TABLE flow_runs
     CHECK (execution_source IN ('inbound', 'broadcast_reply', 'automation', 'manual'));
 
 ALTER TABLE contacts
-  ADD COLUMN IF NOT EXISTS marketing_opt_in BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS marketing_opt_in BOOLEAN NOT NULL DEFAULT TRUE,
   ADD COLUMN IF NOT EXISTS marketing_opt_out BOOLEAN NOT NULL DEFAULT FALSE,
   ADD COLUMN IF NOT EXISTS unsubscribed_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS invalid_number BOOLEAN NOT NULL DEFAULT FALSE,

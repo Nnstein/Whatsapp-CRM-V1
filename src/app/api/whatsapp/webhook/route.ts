@@ -89,6 +89,13 @@ interface WhatsAppMessage {
   context?: { id: string }
 }
 
+interface WhatsAppStatusError {
+  code?: number
+  title?: string
+  message?: string
+  error_data?: { details?: string }
+}
+
 interface WhatsAppWebhookEntry {
   id: string
   changes: Array<{
@@ -108,6 +115,7 @@ interface WhatsAppWebhookEntry {
         status: string
         timestamp: string
         recipient_id: string
+        errors?: WhatsAppStatusError[]
       }>
     }
     field: string
@@ -383,7 +391,31 @@ async function handleStatusUpdate(status: {
   status: string
   timestamp: string
   recipient_id: string
+  errors?: WhatsAppStatusError[]
 }) {
+  const firstError = status.errors?.[0]
+  const failureCode = firstError?.code != null ? String(firstError.code) : null
+  const failureParts = [
+    firstError?.title?.trim(),
+    (firstError?.error_data?.details ?? firstError?.message)?.trim(),
+  ].filter((part, idx, arr): part is string => Boolean(part) && arr.indexOf(part) === idx)
+  const failureMessage =
+    failureParts.length > 0
+      ? failureParts.join(' — ')
+      : failureCode
+        ? `Meta delivery error ${failureCode}`
+        : null
+
+  if (status.status === 'failed') {
+    console.error('[webhook] WhatsApp message delivery failed:', {
+      messageId: status.id,
+      recipientId: status.recipient_id,
+      code: failureCode,
+      message: failureMessage,
+      errors: status.errors ?? [],
+    })
+  }
+
   // 1) Mirror onto messages (legacy behavior) — Meta's status values
   //    already match the CHECK constraint on messages.status. No
   //    `.select()`: message_id is NOT unique (migration 009 — Meta ids
@@ -426,6 +458,10 @@ async function handleStatusUpdate(status: {
     if (status.status === 'sent' && !('sent_at' in update)) update.sent_at = tsIso
     if (status.status === 'delivered') update.delivered_at = tsIso
     if (status.status === 'read') update.read_at = tsIso
+    if (status.status === 'failed') {
+      if (failureCode) update.failure_code = failureCode
+      if (failureMessage) update.error_message = failureMessage
+    }
 
     const { error: recUpdateErr } = await supabaseAdmin()
       .from('broadcast_recipients')
@@ -444,6 +480,12 @@ async function handleStatusUpdate(status: {
       whatsappMessageId: status.id,
       status: status.status,
       timestamp: tsIso,
+      errorMessage:
+        status.status === 'failed' && failureMessage
+          ? failureCode
+            ? `[${failureCode}] ${failureMessage}`
+            : failureMessage
+          : undefined,
     })
   }
 
@@ -470,6 +512,8 @@ async function handleStatusUpdate(status: {
           whatsapp_message_id: status.id,
           conversation_id: msgRow.conversation_id,
           status: status.status,
+          ...(failureCode ? { error_code: failureCode } : {}),
+          ...(failureMessage ? { error_message: failureMessage } : {}),
         }
       )
     }

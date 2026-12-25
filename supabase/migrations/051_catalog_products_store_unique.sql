@@ -12,6 +12,11 @@
 -- while store sync can use fast native bulk ON CONFLICT upserts.
 -- ============================================================
 
+-- Ensure columns exist even if 051 is run before 041.
+ALTER TABLE catalog_products
+  ADD COLUMN IF NOT EXISTS store_connection_id uuid REFERENCES store_connections(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS external_product_id text;
+
 DROP INDEX IF EXISTS catalog_products_store_external_id_idx;
 
 ALTER TABLE catalog_products

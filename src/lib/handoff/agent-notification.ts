@@ -45,6 +45,7 @@ export async function updateAgentHandoffDeliveryStatus(
     whatsappMessageId: string
     status: AgentHandoffDeliveryRecord['status']
     timestamp: string
+    errorMessage?: string | null
   },
 ): Promise<boolean> {
   const { data: existing, error } = await db
@@ -68,7 +69,13 @@ export async function updateAgentHandoffDeliveryStatus(
 
   const { error: updateError } = await db
     .from('agent_handoff_notifications')
-    .update({ status: input.status, updated_at: input.timestamp })
+    .update({
+      status: input.status,
+      updated_at: input.timestamp,
+      ...(input.status === 'failed' && input.errorMessage
+        ? { error_message: input.errorMessage }
+        : {}),
+    })
     .eq('id', existing.id)
   return !updateError
 }

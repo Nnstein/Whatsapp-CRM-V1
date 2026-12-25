@@ -147,6 +147,7 @@ interface ResultingConversation extends Conversation {
 }
 
 type ExtendedRecipient = BroadcastRecipient & {
+  failure_code?: string | null;
   error_code?: string | null;
   reply_route?: string | null;
   routing_decision?: string | null;
@@ -392,7 +393,7 @@ export default function BroadcastDetailPage() {
       r.read_at ?? '',
       r.replied_at ?? '',
       r.routing_decision ?? r.reply_route ?? '',
-      r.error_code ?? '',
+      r.failure_code ?? r.error_code ?? '',
       r.error_message ?? '',
     ]);
     const csv = toCsv([header, ...rows]);
@@ -1026,9 +1027,9 @@ export default function BroadcastDetailPage() {
                         )}
                       </TableCell>
                       <TableCell className="max-w-xs text-xs text-red-400">
-                        {recipient.error_code && (
+                        {(recipient.failure_code ?? recipient.error_code) && (
                           <span className="mr-1 rounded bg-red-500/10 px-1 py-0.5 font-mono text-[10px]">
-                            {recipient.error_code}
+                            {recipient.failure_code ?? recipient.error_code}
                           </span>
                         )}
                         <span className="break-words">
