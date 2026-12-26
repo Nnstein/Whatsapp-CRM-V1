@@ -8,6 +8,7 @@ import { PresenceDot } from "@/components/presence/presence-dot";
 import { presenceLabel } from "@/lib/presence";
 import { cn } from "@/lib/utils";
 import type {
+  AgentRelaySession,
   Conversation,
   Message,
   MessageReaction,
@@ -29,9 +30,7 @@ import {
   Bot,
   UserRound,
   Info,
-  BellRing,
-  ExternalLink,
-  AlertTriangle,
+  Headset,
 } from "lucide-react";
 import { format, isToday, isYesterday } from "date-fns";
 import { renderTemplateBody } from "@/lib/whatsapp/template-validators";
@@ -56,7 +55,10 @@ import { TemplatePicker, type TemplateSendValues } from "./template-picker";
 import { ProductPickerModal } from "./product-picker-modal";
 import { buildReplyPreview } from "./reply-quote";
 import { getEffectiveHandler } from "@/lib/inbox/handling-mode";
-import { buildOffCrmWhatsAppUrl } from "@/lib/broadcasts/composer";
+import {
+  formatRelayComposerNotice,
+  formatRelayHeaderChip,
+} from "@/lib/handoff/relay-ui";
 import { enrichMetaOrder, type MetaOrderProductRow } from "@/lib/whatsapp/meta-order";
 import { toast } from "sonner";
 
@@ -118,6 +120,20 @@ interface MessageThreadProps {
   onToggleContactPanel?: () => void;
   /** Mobile-only trigger to open the customer/handoff context drawer. */
   onOpenMobileContext?: () => void;
+  /** Open WhatsApp relay session for this conversation, if any. */
+  activeRelaySession?: AgentRelaySession | null;
+  /** 1-based FIFO queue position when activeRelaySession.status === 'queued'. */
+  relayQueuePosition?: number;
+  /** Fired after the user clicks Take over in the relay composer bar. */
+  onRelayTakenOver?: (
+    conversationId: string,
+    endedSessionId: string,
+    convPatch: {
+      handling_mode?: "ai" | "human";
+      assigned_agent_id?: string | null;
+      status?: ConversationStatus;
+    },
+  ) => void;
 }
 
 function formatDateSeparator(dateStr: string): string {
@@ -178,8 +194,11 @@ export function MessageThread({
   contactPanelOpen,
   onToggleContactPanel,
   onOpenMobileContext,
+  activeRelaySession,
+  relayQueuePosition,
+  onRelayTakenOver,
 }: MessageThreadProps) {
-  const { user } = useAuth();
+  const { user, canSendMessages } = useAuth();
   const { getPresence, getRow, now } = usePresence();
   const [loading, setLoading] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -254,65 +273,7 @@ export function MessageThread({
     }, 700);
   }, [isRefreshing, onRefresh]);
   const [replyTo, setReplyTo] = useState<ReplyDraft | null>(null);
-  const [handoffBanner, setHandoffBanner] = useState<{
-    summary: string;
-    waStatus?: string | null;
-    waError?: string | null;
-  } | null>(null);
-
-  useEffect(() => {
-    if (!conversation?.id) {
-      setHandoffBanner(null);
-      return;
-    }
-    let cancelled = false;
-    (async () => {
-      const supabase = createClient();
-      const { data: waRow, error: waErr } = await supabase
-        .from("agent_handoff_notifications")
-        .select("summary_text, status, error_message")
-        .eq("conversation_id", conversation.id)
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      if (cancelled) return;
-      if (!waErr && waRow) {
-        setHandoffBanner({
-          summary:
-            (waRow.summary_text as string | null) ||
-            "Conversation handed off to a human agent.",
-          waStatus: (waRow.status as string | null) ?? null,
-          waError: (waRow.error_message as string | null) ?? null,
-        });
-        return;
-      }
-
-      const { data: crmRow } = await supabase
-        .from("notifications")
-        .select("title, body")
-        .eq("conversation_id", conversation.id)
-        .eq("type", "conversation_handoff")
-        .order("created_at", { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      if (cancelled) return;
-      if (crmRow) {
-        setHandoffBanner({
-          summary:
-            (crmRow.body as string | null) ||
-            (crmRow.title as string | null) ||
-            "Conversation handed off to a human agent.",
-        });
-      } else {
-        setHandoffBanner(null);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [conversation?.id, resyncToken]);
+  const [takingOver, setTakingOver] = useState(false);
 
   // Profiles are bounded by RLS to rows the current user is allowed to
   // see — today that's just the current user, but the dropdown keeps the
@@ -1078,6 +1039,50 @@ export function MessageThread({
   const assignLabel = assignedAgentId
     ? (currentAssignee?.full_name ?? "Assigned")
     : "Assign";
+  const hasOpenRelay = Boolean(
+    activeRelaySession && activeRelaySession.status !== "ended",
+  );
+  const relayAgentName = activeRelaySession
+    ? (profiles.find((p) => p.user_id === activeRelaySession.agent_user_id)
+        ?.full_name ?? "Agent")
+    : "Agent";
+  const relayHeaderChip = activeRelaySession
+    ? formatRelayHeaderChip(activeRelaySession, relayAgentName, relayQueuePosition)
+    : null;
+  const relayComposerNotice = activeRelaySession
+    ? formatRelayComposerNotice(activeRelaySession, relayAgentName)
+    : null;
+
+  const handleTakeOver = async () => {
+    if (!canSendMessages || !conversation || !activeRelaySession || takingOver) return;
+    setTakingOver(true);
+    try {
+      const res = await fetch(
+        `/api/conversations/${conversation.id}/relay/takeover`,
+        { method: "POST" },
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || `HTTP ${res.status}`);
+      }
+      toast.success("You took over this conversation");
+      onRelayTakenOver?.(
+        conversation.id,
+        data.ended_session_id ?? activeRelaySession.id,
+        data.conversation ?? {
+          handling_mode: "human",
+          assigned_agent_id: user?.id ?? null,
+          status: "open",
+        },
+      );
+    } catch (err) {
+      toast.error(
+        err instanceof Error ? err.message : "Failed to take over conversation",
+      );
+    } finally {
+      setTakingOver(false);
+    }
+  };
 
   return (
     // `min-w-0` is load-bearing: the page already puts min-w-0 on the
@@ -1124,6 +1129,17 @@ export function MessageThread({
             <Clock className="h-3 w-3" />
             {sessionInfo.remaining}
           </Badge>
+          {relayHeaderChip && (
+            <Badge
+              variant="outline"
+              className={cn(
+                "ml-1 inline-flex gap-1 border-emerald-500/30 bg-emerald-500/10 text-[10px] text-emerald-400",
+              )}
+            >
+              <Headset className="h-3 w-3 shrink-0" />
+              <span className="truncate">{relayHeaderChip}</span>
+            </Badge>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
@@ -1192,11 +1208,8 @@ export function MessageThread({
             </button>
           )}
 
-          {/* AI/Human handler indicator + toggle. Shows who is expected
-              to reply right now — the auto-reply bot (AI) or a person
-              (handed off / assigned). Clicking flips ownership; the
-              confirmation toast explains what changed. */}
-          {onHandlingModeChange && (
+          {/* AI/Human handler indicator + toggle — hidden while a WhatsApp relay owns the thread. */}
+          {!hasOpenRelay && onHandlingModeChange && (
             <button
               type="button"
               onClick={handleToggleHandlingMode}
@@ -1249,7 +1262,8 @@ export function MessageThread({
             </DropdownMenuContent>
           </DropdownMenu>
 
-          {/* Assign dropdown */}
+          {/* Assign dropdown — hidden while a WhatsApp relay owns the thread. */}
+          {!hasOpenRelay && (
           <DropdownMenu>
             <DropdownMenuTrigger
               className={cn(
@@ -1313,59 +1327,9 @@ export function MessageThread({
               )}
             </DropdownMenuContent>
           </DropdownMenu>
+          )}
         </div>
       </div>
-
-      {/* Compact Handoff Summary Strip — visible on mobile & desktop when handed off */}
-      {handoffBanner && (
-        <div className="border-b border-amber-500/25 bg-amber-500/10 px-3 py-2 sm:px-4">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="min-w-0 flex-1 space-y-0.5">
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold text-amber-400">
-                <BellRing className="h-3.5 w-3.5 shrink-0" />
-                <span>Handoff Summary</span>
-                {handoffBanner.waStatus === "failed" && (
-                  <span className="inline-flex items-center gap-1 rounded bg-red-500/20 px-1.5 py-0.5 text-[10px] text-red-300">
-                    <AlertTriangle className="h-2.5 w-2.5" />
-                    WhatsApp alert failed
-                  </span>
-                )}
-              </div>
-              <p className="line-clamp-2 text-xs text-foreground">
-                {handoffBanner.summary}
-              </p>
-              {handoffBanner.waError && (
-                <p className="text-[11px] text-red-300">
-                  Notification error: {handoffBanner.waError}
-                </p>
-              )}
-            </div>
-            <div className="flex shrink-0 items-center gap-2">
-              {onOpenMobileContext && (
-                <button
-                  type="button"
-                  onClick={onOpenMobileContext}
-                  className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[11px] font-medium text-amber-300 hover:bg-amber-500/25 lg:hidden"
-                >
-                  Full context
-                </button>
-              )}
-              {buildOffCrmWhatsAppUrl(contact.phone) && (
-                <a
-                  href={buildOffCrmWhatsAppUrl(contact.phone)!}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  title="Messages sent in personal WhatsApp will not automatically synchronize with Prima."
-                  className="inline-flex items-center gap-1 rounded-md border border-border bg-card/80 px-2 py-1 text-[11px] font-medium text-foreground hover:bg-muted"
-                >
-                  <ExternalLink className="h-3 w-3" />
-                  <span>Open in personal WhatsApp — off-CRM</span>
-                </a>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* Messages Area */}
       <ScrollArea ref={scrollRef} className="min-h-0 flex-1 px-4 py-4">
@@ -1452,6 +1416,11 @@ export function MessageThread({
                               ? templatesByName[msg.template_name]
                               : undefined
                           }
+                          relayAgentName={
+                            msg.relay_session_id
+                              ? (profiles.find((p) => p.user_id === msg.sender_id)?.full_name ?? "Agent")
+                              : undefined
+                          }
                         />
                       </MessageActions>
                     </>
@@ -1463,21 +1432,40 @@ export function MessageThread({
         )}
       </ScrollArea>
 
-      {/* Composer */}
-      <MessageComposer
-        conversationId={conversation.id}
-        sessionExpired={sessionInfo.expired}
-        onSend={handleSend}
-        onSendMedia={handleSendMedia}
-        onOpenTemplates={handleOpenTemplates}
-        onOpenProducts={handleOpenProducts}
-        replyTo={
-          replyTo
-            ? { id: replyTo.id, authorLabel: replyTo.authorLabel, preview: replyTo.preview }
-            : null
-        }
-        onClearReply={() => setReplyTo(null)}
-      />
+      {/* Composer — replaced with a single-line Take over bar while a WhatsApp relay owns the thread. */}
+      {hasOpenRelay && relayComposerNotice ? (
+        <div className="flex items-center justify-between gap-3 border-t border-border bg-card px-4 py-3">
+          <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+            <Headset className="h-4 w-4 shrink-0 text-emerald-500" />
+            <span className="truncate">{relayComposerNotice}</span>
+          </div>
+          {canSendMessages && (
+            <button
+              type="button"
+              onClick={() => void handleTakeOver()}
+              disabled={takingOver}
+              className="inline-flex h-8 shrink-0 items-center rounded-md border border-border bg-background px-3 text-xs font-medium text-foreground transition-colors hover:bg-muted disabled:opacity-60"
+            >
+              {takingOver ? "Taking over…" : "Take over"}
+            </button>
+          )}
+        </div>
+      ) : (
+        <MessageComposer
+          conversationId={conversation.id}
+          sessionExpired={sessionInfo.expired}
+          onSend={handleSend}
+          onSendMedia={handleSendMedia}
+          onOpenTemplates={handleOpenTemplates}
+          onOpenProducts={handleOpenProducts}
+          replyTo={
+            replyTo
+              ? { id: replyTo.id, authorLabel: replyTo.authorLabel, preview: replyTo.preview }
+              : null
+          }
+          onClearReply={() => setReplyTo(null)}
+        />
+      )}
 
       {/* Template picker modal */}
       <TemplatePicker

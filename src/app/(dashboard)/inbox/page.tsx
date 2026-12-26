@@ -1,13 +1,20 @@
 "use client";
 
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import {
   CONVERSATION_SELECT,
   normalizeConversation,
 } from "@/lib/inbox/conversations";
-import type { Conversation, Message, Contact, ConversationStatus } from "@/types";
+import type {
+  AgentRelaySession,
+  Conversation,
+  Message,
+  Contact,
+  ConversationStatus,
+} from "@/types";
+import { computeQueuePositions } from "@/lib/handoff/relay-ui";
 import { useRealtime } from "@/hooks/use-realtime";
 import { ConversationList } from "@/components/inbox/conversation-list";
 import { MessageThread } from "@/components/inbox/message-thread";
@@ -44,6 +51,7 @@ export default function InboxPage() {
   const [whatsappConnected, setWhatsappConnected] = useState<boolean | null>(
     null
   );
+  const [relaySessions, setRelaySessions] = useState<AgentRelaySession[]>([]);
   /**
    * Bumped whenever we want children (ConversationList, MessageThread)
    * to refetch from the DB — used as a safety net against missed
@@ -374,6 +382,109 @@ export default function InboxPage() {
     [activeConversation, hydrateConversation]
   );
 
+  // Fetch open WhatsApp relay sessions for badges, header chips, and Take over bar
+  useEffect(() => {
+    let cancelled = false;
+    const supabase = createClient();
+    supabase
+      .from("agent_relay_sessions")
+      .select("*")
+      .in("status", ["queued", "awaiting_start", "active"])
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error) {
+          // Migration 054 may not be applied yet — fail quietly
+          return;
+        }
+        setRelaySessions((data as AgentRelaySession[]) ?? []);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [resyncToken]);
+
+  const handleRelaySessionEvent = useCallback(
+    (event: {
+      eventType: string;
+      new: AgentRelaySession;
+      old: Partial<AgentRelaySession>;
+    }) => {
+      const row = event.new;
+      setRelaySessions((prev) => {
+        if (event.eventType === "DELETE" || row.status === "ended") {
+          const targetId = event.eventType === "DELETE" ? event.old.id : row.id;
+          return prev.filter((s) => s.id !== targetId);
+        }
+        const exists = prev.some((s) => s.id === row.id);
+        if (exists) return prev.map((s) => (s.id === row.id ? row : s));
+        return [...prev, row];
+      });
+    },
+    [],
+  );
+
+  const openRelayByConversationId = useMemo(() => {
+    const map = new Map<string, AgentRelaySession>();
+    for (const s of relaySessions) {
+      if (s.status !== "ended") map.set(s.conversation_id, s);
+    }
+    return map;
+  }, [relaySessions]);
+
+  const openRelayConversationIds = useMemo(
+    () => new Set(openRelayByConversationId.keys()),
+    [openRelayByConversationId],
+  );
+
+  const queuePositionBySessionId = useMemo(
+    () => computeQueuePositions(relaySessions),
+    [relaySessions],
+  );
+
+  const activeRelaySession = activeConversation
+    ? openRelayByConversationId.get(activeConversation.id) ?? null
+    : null;
+  const activeRelayQueuePosition = activeRelaySession
+    ? queuePositionBySessionId.get(activeRelaySession.id)
+    : undefined;
+
+  const handleRelayTakenOver = useCallback(
+    (
+      conversationId: string,
+      endedSessionId: string,
+      convPatch: {
+        handling_mode?: "ai" | "human";
+        assigned_agent_id?: string | null;
+        status?: ConversationStatus;
+      },
+    ) => {
+      setRelaySessions((prev) => prev.filter((s) => s.id !== endedSessionId));
+      setConversations((prev) =>
+        prev.map((c) =>
+          c.id === conversationId
+            ? {
+                ...c,
+                ...(convPatch.handling_mode ? { handling_mode: convPatch.handling_mode } : {}),
+                ...(convPatch.status ? { status: convPatch.status } : {}),
+                assigned_agent_id: convPatch.assigned_agent_id ?? undefined,
+              }
+            : c,
+        ),
+      );
+      setActiveConversation((prev) =>
+        prev && prev.id === conversationId
+          ? {
+              ...prev,
+              ...(convPatch.handling_mode ? { handling_mode: convPatch.handling_mode } : {}),
+              ...(convPatch.status ? { status: convPatch.status } : {}),
+              assigned_agent_id: convPatch.assigned_agent_id ?? undefined,
+            }
+          : prev,
+      );
+    },
+    [],
+  );
+
   // Subscribe to realtime. The `isConnected` flag below feeds the
   // reconnect resync: realtime is best-effort and events sent while the
   // WS was disconnected (laptop sleep, network blip, background-tab
@@ -382,6 +493,7 @@ export default function InboxPage() {
     channelName: "inbox-realtime",
     onMessageEvent: handleMessageEvent,
     onConversationEvent: handleConversationEvent,
+    onRelaySessionEvent: handleRelaySessionEvent,
     enabled: true,
   });
 
@@ -664,6 +776,7 @@ export default function InboxPage() {
             onSelect={handleSelectConversation}
             conversations={conversations}
             onConversationsLoaded={handleConversationsLoaded}
+            openRelayConversationIds={openRelayConversationIds}
             resyncToken={resyncToken}
           />
         </div>
@@ -700,6 +813,9 @@ export default function InboxPage() {
             contactPanelOpen={contactPanelOpen}
             onToggleContactPanel={handleToggleContactPanel}
             onOpenMobileContext={() => setMobileContextOpen(true)}
+            activeRelaySession={activeRelaySession}
+            relayQueuePosition={activeRelayQueuePosition}
+            onRelayTakenOver={handleRelayTakenOver}
           />
         </div>
 
@@ -712,6 +828,7 @@ export default function InboxPage() {
             <ContactSidebar
               contact={activeContact}
               conversationId={activeConversation?.id}
+              activeRelaySession={activeRelaySession}
             />
           </div>
         )}
@@ -731,6 +848,7 @@ export default function InboxPage() {
             <ContactSidebar
               contact={activeContact}
               conversationId={activeConversation?.id}
+              activeRelaySession={activeRelaySession}
               className="w-full border-l-0"
             />
           </div>

@@ -4,7 +4,14 @@ import { useState, useEffect, useCallback } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { useAuth } from "@/hooks/use-auth";
 import { cn } from "@/lib/utils";
-import type { Contact, Deal, ContactNote, Tag } from "@/types";
+import type {
+  AgentRelaySession,
+  Contact,
+  Deal,
+  ContactNote,
+  Tag,
+} from "@/types";
+import { formatSidebarRelayProblem } from "@/lib/handoff/relay-ui";
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -33,10 +40,8 @@ import { buildOffCrmWhatsAppUrl } from "@/lib/broadcasts/composer";
 
 interface HandoffContextInfo {
   summary: string;
-  status?: string | null;
-  errorMessage?: string | null;
+  problemLine?: string | null;
   createdAt: string;
-  source: "whatsapp" | "crm";
 }
 
 interface CollectedVariableRow {
@@ -48,12 +53,14 @@ interface CollectedVariableRow {
 interface ContactSidebarProps {
   contact: Contact | null;
   conversationId?: string;
+  activeRelaySession?: AgentRelaySession | null;
   className?: string;
 }
 
 export function ContactSidebar({
   contact,
   conversationId,
+  activeRelaySession,
   className,
 }: ContactSidebarProps) {
   const { accountId } = useAuth();
@@ -154,27 +161,42 @@ export function ContactSidebar({
     }
     setCollectedVars(varsList);
 
-    // Fetch latest handoff summary (prefer WhatsApp delivery log, fallback to CRM notification)
+    // Fetch latest handoff summary once from agent_relay_sessions; fall back
+    // to CRM conversation_handoff notification only when no relay session exists.
     if (conversationId) {
       let resolvedHandoff: HandoffContextInfo | null = null;
 
-      const { data: waNotif, error: waErr } = await supabase
-        .from("agent_handoff_notifications")
-        .select("summary_text, status, error_message, created_at")
+      const { data: relayRow, error: relayErr } = await supabase
+        .from("agent_relay_sessions")
+        .select("agent_user_id, status, end_reason, summary_text, summary_error, created_at")
         .eq("conversation_id", conversationId)
         .order("created_at", { ascending: false })
         .limit(1)
         .maybeSingle();
 
-      if (!waErr && waNotif) {
+      if (!relayErr && relayRow) {
+        let agentName = "Agent";
+        if (relayRow.agent_user_id) {
+          const { data: prof } = await supabase
+            .from("profiles")
+            .select("full_name")
+            .eq("user_id", relayRow.agent_user_id)
+            .maybeSingle();
+          if (prof?.full_name) agentName = prof.full_name as string;
+        }
         resolvedHandoff = {
           summary:
-            (waNotif.summary_text as string | null) ||
+            (relayRow.summary_text as string | null) ||
             "Conversation handed off to human agent.",
-          status: (waNotif.status as string | null) ?? null,
-          errorMessage: (waNotif.error_message as string | null) ?? null,
-          createdAt: waNotif.created_at as string,
-          source: "whatsapp",
+          problemLine: formatSidebarRelayProblem(
+            {
+              status: relayRow.status as AgentRelaySession["status"],
+              end_reason: (relayRow.end_reason as AgentRelaySession["end_reason"]) ?? null,
+              summary_error: (relayRow.summary_error as string | null) ?? null,
+            },
+            agentName,
+          ),
+          createdAt: relayRow.created_at as string,
         };
       } else {
         const { data: crmNotif } = await supabase
@@ -192,8 +214,8 @@ export function ContactSidebar({
               (crmNotif.body as string | null) ||
               (crmNotif.title as string | null) ||
               "Conversation handed off to human agent.",
+            problemLine: null,
             createdAt: crmNotif.created_at as string,
-            source: "crm",
           };
         }
       }
@@ -207,7 +229,7 @@ export function ContactSidebar({
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchContactData();
-  }, [fetchContactData]);
+  }, [fetchContactData, activeRelaySession?.id, activeRelaySession?.status]);
 
   const handleCopyPhone = useCallback(async () => {
     if (!contact?.phone) return;
@@ -363,38 +385,22 @@ export function ContactSidebar({
             </Button>
           </div>
 
-          {/* Handoff Summary (when present) */}
+          {/* Handoff Summary (shown once, here in the sidebar) */}
           {handoffInfo && (
             <>
               <div className="my-4 border-t border-border" />
-              <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-amber-400">
-                    <BellRing className="h-3.5 w-3.5" />
-                    Handoff Summary
-                  </div>
-                  {handoffInfo.status && (
-                    <span
-                      className={cn(
-                        "rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase",
-                        handoffInfo.status === "failed"
-                          ? "bg-red-500/15 text-red-400"
-                          : "bg-emerald-500/15 text-emerald-400",
-                      )}
-                    >
-                      WA: {handoffInfo.status}
-                    </span>
-                  )}
+              <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3">
+                <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                  <BellRing className="h-3.5 w-3.5 text-primary" />
+                  Handoff Summary
                 </div>
                 <p className="whitespace-pre-wrap text-xs leading-relaxed text-foreground">
                   {handoffInfo.summary}
                 </p>
-                {handoffInfo.errorMessage && (
-                  <p className="flex items-start gap-1 rounded bg-red-500/10 p-1.5 text-[11px] text-red-400">
+                {handoffInfo.problemLine && (
+                  <p className="flex items-start gap-1 rounded bg-amber-500/10 p-1.5 text-[11px] text-amber-300">
                     <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
-                    <span>
-                      WhatsApp alert failed: {handoffInfo.errorMessage}
-                    </span>
+                    <span>{handoffInfo.problemLine}</span>
                   </p>
                 )}
                 <p className="text-[10px] text-muted-foreground">
@@ -454,7 +460,7 @@ export function ContactSidebar({
                     <span className="font-medium text-muted-foreground">
                       {v.key}
                     </span>
-                    <span className="max-w-[60%] break-words text-right text-foreground">
+                    <span className="max-w-[60%] wrap-break-word text-right text-foreground">
                       {v.value}
                     </span>
                   </div>

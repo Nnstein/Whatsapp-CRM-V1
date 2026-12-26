@@ -16,6 +16,7 @@
 
 import { supabaseAdmin } from '@/lib/flows/admin-client';
 import { engineSendText } from '@/lib/flows/meta-send';
+import { startRelayHandoff } from '@/lib/handoff/relay-service';
 
 export type HandoffIntent = 'human_request' | null;
 
@@ -82,29 +83,25 @@ export async function dispatchHandoffIntent(args: HandoffIntentArgs): Promise<bo
 
   const db = supabaseAdmin();
   try {
-    // Sticky switch to human handling (migration 046). Keep the legacy
-    // ai_autoreply_disabled flag in sync for older readers.
-    await db
-      .from('conversations')
-      .update({ handling_mode: 'human', ai_autoreply_disabled: true, status: 'pending' })
-      .eq('id', args.conversationId);
-
-    await engineSendText({
+    const result = await startRelayHandoff({
+      db,
       accountId: args.accountId,
-      userId: args.configOwnerUserId,
       conversationId: args.conversationId,
-      contactId: args.contactId,
-      text: CONFIRMATION[detectLang(args.inboundText)],
+      triggeringText: args.inboundText,
+      note: 'Customer requested a human agent',
     });
 
-    try {
-      await db.rpc('create_handoff_notification', {
-        p_account_id: args.accountId,
-        p_conversation_id: args.conversationId,
-        p_reason: 'Customer requested a human agent',
+    // Only send the legacy confirmation when the relay fell back to CRM-only
+    // mode. When queued/awaiting_start, startRelayHandoff owns the customer
+    // waiting message; when active immediately, no extra bot text is sent.
+    if (result.outcome === 'fallback') {
+      await engineSendText({
+        accountId: args.accountId,
+        userId: args.configOwnerUserId,
+        conversationId: args.conversationId,
+        contactId: args.contactId,
+        text: CONFIRMATION[detectLang(args.inboundText)],
       });
-    } catch (err) {
-      console.error('[handoff-intent] create_handoff_notification failed:', err);
     }
 
     return true;

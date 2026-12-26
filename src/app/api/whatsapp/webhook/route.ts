@@ -19,7 +19,13 @@ import {
 import { detectLanguageFromText } from '@/lib/i18n/language-detector'
 import { loadAiConfig } from '@/lib/ai/config'
 import { dispatchWebhookEvent } from '@/lib/webhooks/deliver'
-import { updateAgentHandoffDeliveryStatus } from '@/lib/handoff/agent-notification'
+import { handleRelayStatusUpdate } from '@/lib/handoff/relay-service'
+import {
+  refreshAgentWindowIfKnownAgent,
+  tryForwardCustomerReaction,
+  tryHandleAgentInboundMessage,
+  tryHandleCustomerRelayMessage,
+} from '@/lib/handoff/relay-router'
 import { shouldSchedule131049Retry } from '@/lib/whatsapp/broadcast-retry'
 import { claimInboundMessage } from '@/lib/whatsapp/inbound-receipts'
 import {
@@ -338,7 +344,8 @@ async function processWebhook(body: { entry?: WhatsAppWebhookEntry[] }) {
           // the admin who saved the WhatsApp config.
           config.user_id,
           decryptedAccessToken,
-          config.id
+          config.id,
+          phoneNumberId
         )
       }
     }
@@ -424,7 +431,12 @@ async function handleStatusUpdate(status: {
   //    assume a single row.
   const { error: msgErr } = await supabaseAdmin()
     .from('messages')
-    .update({ status: status.status })
+    .update({
+      status: status.status,
+      ...(status.status === 'failed' && failureMessage
+        ? { error_message: failureCode ? `[${failureCode}] ${failureMessage}` : failureMessage }
+        : {}),
+    })
     .eq('message_id', status.id)
 
   if (msgErr) {
@@ -498,19 +510,13 @@ async function handleStatusUpdate(status: {
     }
   }
 
-  // 3) Mirror delivery/read/failure outcomes for agent handoff templates.
-  if (status.status === 'sent' || status.status === 'delivered'
-    || status.status === 'read' || status.status === 'failed') {
-    await updateAgentHandoffDeliveryStatus(supabaseAdmin(), {
+  // 3) Handle late failures on WhatsApp agent relay summaries and relayed messages.
+  if (status.status === 'failed') {
+    await handleRelayStatusUpdate(supabaseAdmin(), {
       whatsappMessageId: status.id,
       status: status.status,
-      timestamp: tsIso,
-      errorMessage:
-        status.status === 'failed' && failureMessage
-          ? failureCode
-            ? `[${failureCode}] ${failureMessage}`
-            : failureMessage
-          : undefined,
+      failureCode,
+      failureMessage,
     })
   }
 
@@ -675,13 +681,37 @@ async function processMessage(
   accountId: string,
   configOwnerUserId: string,
   accessToken: string,
-  whatsappConfigId: string
+  whatsappConfigId: string,
+  phoneNumberId: string
 ) {
   const claimed = await claimInboundMessage(supabaseAdmin(), accountId, message.id)
   if (!claimed) return
 
   const senderPhone = normalizePhone(message.from)
   const contactName = contact.profile.name
+
+  // Keep known agents' 24h windows fresh even when they have no open session
+  // (so staff can test flows/AI as normal customers from their own phone).
+  await refreshAgentWindowIfKnownAgent(supabaseAdmin(), {
+    accountId,
+    whatsappConfigId,
+    senderPhone,
+    timestampSec: message.timestamp,
+  })
+
+  // Intercept active/awaiting_start agent replies BEFORE findOrCreateContact so
+  // agent messages never create a contact or trigger flows/AI.
+  const agentRelay = await tryHandleAgentInboundMessage(supabaseAdmin(), {
+    accountId,
+    whatsappConfigId,
+    phoneNumberId,
+    accessToken,
+    message,
+  })
+  if (agentRelay.handled) {
+    await updateInboundRoutingDecision(accountId, message.id, 'agent_relay')
+    return
+  }
 
   // Find or create contact
   const contactOutcome = await findOrCreateContact(
@@ -719,6 +749,13 @@ async function processMessage(
   // Done before parseMessageContent so the media-URL fetch is skipped.
   if (message.type === 'reaction') {
     await handleReaction(message, conversation.id, contactRecord.id)
+    await tryForwardCustomerReaction(supabaseAdmin(), {
+      accountId,
+      whatsappConfigId,
+      phoneNumberId,
+      accessToken,
+      conversationId: conversation.id,
+    })
     await updateInboundRoutingDecision(accountId, message.id, 'reaction')
     return
   }
@@ -810,22 +847,27 @@ async function processMessage(
     .eq('sender_type', 'customer')
   const isFirstInboundMessage = (priorCustomerMsgCount ?? 0) === 0
 
-  const { error: msgError } = await supabaseAdmin().from('messages').insert({
-    conversation_id: conversation.id,
-    sender_type: 'customer',
-    content_type: contentType,
-    content_text: contentText,
-    media_url: mediaUrl,
-    message_id: message.id,
-    status: 'delivered',
-    created_at: new Date(parseInt(message.timestamp) * 1000).toISOString(),
-    reply_to_message_id: replyToInternalId,
-    // Only populated for content_type='interactive'. Migration 010 added
-    // the column; null for every other content_type so existing inserts
-    // behave identically.
-    interactive_reply_id: interactiveReplyId,
-    order_data: orderData,
-  })
+  const insertedCreatedAt = new Date(parseInt(message.timestamp) * 1000).toISOString()
+  const { data: insertedMsg, error: msgError } = await supabaseAdmin()
+    .from('messages')
+    .insert({
+      conversation_id: conversation.id,
+      sender_type: 'customer',
+      content_type: contentType,
+      content_text: contentText,
+      media_url: mediaUrl,
+      message_id: message.id,
+      status: 'delivered',
+      created_at: insertedCreatedAt,
+      reply_to_message_id: replyToInternalId,
+      // Only populated for content_type='interactive'. Migration 010 added
+      // the column; null for every other content_type so existing inserts
+      // behave identically.
+      interactive_reply_id: interactiveReplyId,
+      order_data: orderData,
+    })
+    .select('id, created_at')
+    .single()
 
   if (msgError) {
     console.error('Error inserting message:', msgError)
@@ -849,6 +891,31 @@ async function processMessage(
 
   if (convError) {
     console.error('Error updating conversation:', convError)
+  }
+
+  // Intercept customer messages belonging to an open relay session BEFORE
+  // flows, broadcast replies, keyword automations, cart/handoff intents, or AI.
+  const customerRelay = await tryHandleCustomerRelayMessage(supabaseAdmin(), {
+    accountId,
+    whatsappConfigId,
+    phoneNumberId,
+    accessToken,
+    conversationId: conversation.id,
+    messageRowId: (insertedMsg?.id as string | undefined) ?? '',
+    messageCreatedAt:
+      (insertedMsg?.created_at as string | undefined) ?? insertedCreatedAt,
+    message,
+  })
+  if (customerRelay.handled) {
+    await updateInboundRoutingDecision(accountId, message.id, 'customer_relay')
+    await dispatchWebhookEvent(supabaseAdmin(), accountId, 'message.received', {
+      conversation_id: conversation.id,
+      contact_id: contactRecord.id,
+      whatsapp_message_id: message.id,
+      content_type: contentType,
+      text: contentText,
+    })
+    return
   }
 
   const inboundText = message.type === 'order' ? '' : (contentText ?? message.text?.body ?? '')

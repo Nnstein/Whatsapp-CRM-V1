@@ -38,6 +38,8 @@ interface MessageBubbleProps {
   onToggleReaction?: (emoji: string) => void;
   /** Optional template definition used to render rich headers, footers, and buttons. */
   templateMeta?: TemplateBubbleMeta;
+  /** Agent display name when this outgoing message was relayed from WhatsApp. */
+  relayAgentName?: string | null;
 }
 
 function StatusIcon({ status }: { status: Message["status"] }) {
@@ -167,7 +169,7 @@ function MessageContent({
   switch (message.content_type) {
     case "text":
       return (
-        <p className="whitespace-pre-wrap break-words text-sm">
+        <p className="whitespace-pre-wrap wrap-break-word text-sm">
           {message.content_text}
         </p>
       );
@@ -181,7 +183,7 @@ function MessageContent({
             <MediaUnavailable label="Image" />
           )}
           {message.content_text && (
-            <p className="mt-1 whitespace-pre-wrap break-words text-sm">
+            <p className="mt-1 whitespace-pre-wrap wrap-break-word text-sm">
               {message.content_text}
             </p>
           )}
@@ -201,7 +203,7 @@ function MessageContent({
             <MediaUnavailable label="Video" />
           )}
           {message.content_text && (
-            <p className="mt-1 whitespace-pre-wrap break-words text-sm">
+            <p className="mt-1 whitespace-pre-wrap wrap-break-word text-sm">
               {message.content_text}
             </p>
           )}
@@ -315,7 +317,7 @@ function MessageContent({
           )}
 
           {message.content_text && (
-            <p dir="auto" className="whitespace-pre-wrap break-words text-sm">
+            <p dir="auto" className="whitespace-pre-wrap wrap-break-word text-sm">
               {message.content_text}
             </p>
           )}
@@ -382,7 +384,7 @@ function MessageContent({
             <CornerDownLeft className="h-3 w-3" />
             Button reply
           </span>
-          <p className="whitespace-pre-wrap break-words text-sm">
+          <p className="whitespace-pre-wrap wrap-break-word text-sm">
             {message.content_text || "[Interactive reply]"}
           </p>
         </div>
@@ -393,7 +395,7 @@ function MessageContent({
       const order = message.order_data;
       if (!order) {
         return (
-          <p className="whitespace-pre-wrap break-words text-sm">
+          <p className="whitespace-pre-wrap wrap-break-word text-sm">
             {message.content_text || "WhatsApp cart"}
           </p>
         );
@@ -420,7 +422,7 @@ function MessageContent({
                       className="h-9 w-9 shrink-0 rounded-md object-cover bg-background/60"
                     />
                   )}
-                  <span className="min-w-0 break-words leading-snug">
+                  <span className="min-w-0 wrap-break-word leading-snug">
                     <span className="font-medium">
                       {item.quantity} × {item.product_name}
                     </span>
@@ -437,7 +439,7 @@ function MessageContent({
             <span>{formatMetaMoney(order.total, order.currency)}</span>
           </div>
           {order.text && (
-            <p className="mt-2 whitespace-pre-wrap break-words text-xs text-muted-foreground">
+            <p className="mt-2 whitespace-pre-wrap wrap-break-word text-xs text-muted-foreground">
               {order.text}
             </p>
           )}
@@ -447,7 +449,7 @@ function MessageContent({
 
     default:
       return (
-        <p className="whitespace-pre-wrap break-words text-sm">
+        <p className="whitespace-pre-wrap wrap-break-word text-sm">
           {message.content_text || "[Unsupported message type]"}
         </p>
       );
@@ -461,6 +463,7 @@ export function MessageBubble({
   currentUserId,
   onToggleReaction,
   templateMeta,
+  relayAgentName,
 }: MessageBubbleProps) {
   const isAgent = message.sender_type === "agent" || message.sender_type === "bot";
   const time = format(new Date(message.created_at), "HH:mm");
@@ -511,6 +514,16 @@ export function MessageBubble({
           {isAgent && <StatusIcon status={message.status} />}
         </div>
       </div>
+      {message.relay_session_id && message.sender_type === "agent" && (
+        <span className="mt-0.5 text-[10px] text-muted-foreground/75">
+          via WhatsApp · {relayAgentName?.trim() || "Agent"}
+        </span>
+      )}
+      {message.status === "failed" && message.error_message && (
+        <span className="mt-0.5 max-w-64 text-right text-[10px] text-red-400">
+          {message.error_message}
+        </span>
+      )}
       {reactions && reactions.length > 0 && onToggleReaction && (
         <MessageReactions
           reactions={reactions}

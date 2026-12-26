@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useCallback, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
-import type { Message, Conversation } from "@/types";
+import type { Message, Conversation, AgentRelaySession } from "@/types";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 
 interface RealtimeEvent<T> {
@@ -15,6 +15,7 @@ interface UseRealtimeOptions {
   channelName: string;
   onMessageEvent?: (event: RealtimeEvent<Message>) => void;
   onConversationEvent?: (event: RealtimeEvent<Conversation>) => void;
+  onRelaySessionEvent?: (event: RealtimeEvent<AgentRelaySession>) => void;
   enabled?: boolean;
 }
 
@@ -22,6 +23,7 @@ export function useRealtime({
   channelName,
   onMessageEvent,
   onConversationEvent,
+  onRelaySessionEvent,
   enabled = true,
 }: UseRealtimeOptions) {
   const channelRef = useRef<RealtimeChannel | null>(null);
@@ -34,9 +36,11 @@ export function useRealtime({
   // callbacks, which always run after the render that updates it.
   const onMessageRef = useRef(onMessageEvent);
   const onConversationRef = useRef(onConversationEvent);
+  const onRelaySessionRef = useRef(onRelaySessionEvent);
   useEffect(() => {
     onMessageRef.current = onMessageEvent;
     onConversationRef.current = onConversationEvent;
+    onRelaySessionRef.current = onRelaySessionEvent;
   });
 
   useEffect(() => {
@@ -65,6 +69,17 @@ export function useRealtime({
             eventType: payload.eventType as RealtimeEvent<Conversation>["eventType"],
             new: payload.new as Conversation,
             old: payload.old as Partial<Conversation>,
+          });
+        }
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "agent_relay_sessions" },
+        (payload) => {
+          onRelaySessionRef.current?.({
+            eventType: payload.eventType as RealtimeEvent<AgentRelaySession>["eventType"],
+            new: payload.new as AgentRelaySession,
+            old: payload.old as Partial<AgentRelaySession>,
           });
         }
       )

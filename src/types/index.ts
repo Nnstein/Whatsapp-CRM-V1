@@ -268,6 +268,37 @@ export interface Message {
    * null / undefined    — legacy rows predating the column; treated as 'api'.
    */
   source?: 'api' | 'manual' | 'imported_whatsapp' | null;
+  /** Set when this message was relayed via a WhatsApp agent relay session (migration 054). */
+  relay_session_id?: string | null;
+  /** Meta or relay send failure description when status === 'failed' (migration 054). */
+  error_message?: string | null;
+}
+
+export type AgentRelayStatus = 'queued' | 'awaiting_start' | 'active' | 'ended';
+export type AgentRelayEndReason =
+  | 'agent_end'
+  | 'taken_over'
+  | 'summary_failed'
+  | 'admin';
+
+export interface AgentRelaySession {
+  id: string;
+  account_id: string;
+  conversation_id: string;
+  whatsapp_config_id: string;
+  agent_user_id: string;
+  agent_phone: string;
+  status: AgentRelayStatus;
+  summary_text?: string | null;
+  summary_message_id?: string | null;
+  summary_error?: string | null;
+  queued_at: string;
+  started_at?: string | null;
+  ended_at?: string | null;
+  end_reason?: AgentRelayEndReason | null;
+  last_relayed_customer_message_at?: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 export type ReactionActor = 'customer' | 'agent';

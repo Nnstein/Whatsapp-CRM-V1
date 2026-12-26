@@ -131,3 +131,41 @@ describe('MessageBubble rich templates', () => {
     expect(html).toContain('Here is our latest catalog.')
   })
 })
+
+describe('MessageBubble WhatsApp relay', () => {
+  it('renders faint via WhatsApp caption on agent-relayed outgoing messages', () => {
+    const message = {
+      id: 'message-relay-1',
+      conversation_id: 'conversation-1',
+      sender_type: 'agent',
+      sender_id: 'agent-1',
+      relay_session_id: 'session-1',
+      content_type: 'text',
+      content_text: 'Hi! Checking your order now.',
+      status: 'sent',
+      created_at: '2026-12-26T10:00:00.000Z',
+    } as Message
+
+    const html = renderToStaticMarkup(
+      <MessageBubble message={message} relayAgentName="Sara" />,
+    )
+    expect(html).toContain('via WhatsApp · Sara')
+  })
+
+  it('renders error message under failed outgoing message when error_message is set', () => {
+    const message = {
+      id: 'message-relay-fail',
+      conversation_id: 'conversation-1',
+      sender_type: 'agent',
+      relay_session_id: 'session-1',
+      content_type: 'text',
+      content_text: 'Hello?',
+      status: 'failed',
+      error_message: 'Customer 24-hour window has closed',
+      created_at: '2026-12-26T10:05:00.000Z',
+    } as Message
+
+    const html = renderToStaticMarkup(<MessageBubble message={message} />)
+    expect(html).toContain('Customer 24-hour window has closed')
+  })
+})

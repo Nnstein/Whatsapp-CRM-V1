@@ -1,5 +1,55 @@
-import { describe, it, expect } from 'vitest';
-import { classifyHandoffIntent } from './handoff-intent';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+
+const h = vi.hoisted(() => ({
+  startRelayHandoff: vi.fn(async () => ({ outcome: 'active' as const, sessionId: 's1' })),
+  engineSendText: vi.fn(async () => ({ whatsapp_message_id: 'm1' })),
+}));
+
+vi.mock('@/lib/flows/admin-client', () => ({ supabaseAdmin: () => ({}) }));
+vi.mock('@/lib/flows/meta-send', () => ({ engineSendText: h.engineSendText }));
+vi.mock('@/lib/handoff/relay-service', () => ({ startRelayHandoff: h.startRelayHandoff }));
+
+import { classifyHandoffIntent, dispatchHandoffIntent } from './handoff-intent';
+
+beforeEach(() => {
+  h.startRelayHandoff.mockClear();
+  h.engineSendText.mockClear();
+});
+
+describe('dispatchHandoffIntent — relay delegation', () => {
+  it('delegates to startRelayHandoff and skips duplicate confirmation when relay handles it', async () => {
+    h.startRelayHandoff.mockResolvedValueOnce({ outcome: 'active', sessionId: 's1' });
+    const handled = await dispatchHandoffIntent({
+      accountId: 'acct-1',
+      contactId: 'c1',
+      conversationId: 'conv-1',
+      configOwnerUserId: 'u1',
+      inboundText: 'Can I talk to a human?',
+    });
+    expect(handled).toBe(true);
+    expect(h.startRelayHandoff).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountId: 'acct-1',
+        conversationId: 'conv-1',
+        triggeringText: 'Can I talk to a human?',
+      }),
+    );
+    expect(h.engineSendText).not.toHaveBeenCalled();
+  });
+
+  it('sends legacy confirmation only when startRelayHandoff falls back to CRM-only mode', async () => {
+    h.startRelayHandoff.mockResolvedValueOnce({ outcome: 'fallback', sessionId: '' } as never);
+    const handled = await dispatchHandoffIntent({
+      accountId: 'acct-1',
+      contactId: 'c1',
+      conversationId: 'conv-1',
+      configOwnerUserId: 'u1',
+      inboundText: 'Can I talk to a human?',
+    });
+    expect(handled).toBe(true);
+    expect(h.engineSendText).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe('classifyHandoffIntent — human_request', () => {
   it('matches English requests', () => {

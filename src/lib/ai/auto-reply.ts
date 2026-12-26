@@ -7,6 +7,7 @@ import { buildSystemPrompt } from './defaults'
 import { latestUserMessage } from './query'
 import { engineSendText, engineSendProduct } from '@/lib/flows/meta-send'
 import { extractProductMentions, type ProductRef } from './product-suggest'
+import { startRelayHandoff } from '@/lib/handoff/relay-service'
 
 interface DispatchArgs {
   /** Tenancy key — drives config, contact, and whatsapp_config lookups. */
@@ -121,21 +122,19 @@ export async function dispatchInboundToAiReply(
     })
 
     if (handoff || !text) {
-      // The model can't (or shouldn't) answer — stop auto-replying on
-      // this thread, flip status to pending, and send handoff notification.
-      await db
-        .from('conversations')
-        .update({ status: 'pending', handling_mode: 'human', ai_autoreply_disabled: true })
-        .eq('id', conversationId)
-
+      // The model can't (or shouldn't) answer — funnel through the unified
+      // WhatsApp agent relay (which falls back to CRM-only human ownership +
+      // admin notification when relay is off / no agent resolves).
       try {
-        await db.rpc('create_handoff_notification', {
-          p_account_id: accountId,
-          p_conversation_id: conversationId,
-          p_reason: 'AI assistant requested human hand-off',
+        await startRelayHandoff({
+          db,
+          accountId,
+          conversationId,
+          triggeringText: latestUserMessage(messages),
+          note: 'AI assistant requested human hand-off',
         })
       } catch (err) {
-        console.error('[ai auto-reply] create_handoff_notification failed:', err)
+        console.error('[ai auto-reply] startRelayHandoff failed:', err)
       }
       return
     }

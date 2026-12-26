@@ -76,4 +76,47 @@ describe("sendMediaMessage — payload shape", () => {
       sendMediaMessage({ ...BASE, link: "", kind: "image" }),
     ).rejects.toThrow(/requires a link/);
   });
+
+  it("sends image by mediaId without link", async () => {
+    await sendMediaMessage({
+      phoneNumberId: BASE.phoneNumberId,
+      accessToken: BASE.accessToken,
+      to: BASE.to,
+      kind: "image",
+      mediaId: "media-id-123",
+      caption: "look at this",
+    });
+    expect(captured?.type).toBe("image");
+    expect(captured?.image).toEqual({ id: "media-id-123", caption: "look at this" });
+  });
+
+  it("sends document by mediaId with filename and caption", async () => {
+    await sendMediaMessage({
+      phoneNumberId: BASE.phoneNumberId,
+      accessToken: BASE.accessToken,
+      to: BASE.to,
+      kind: "document",
+      mediaId: "doc-id-9",
+      caption: "receipt",
+      filename: "receipt.pdf",
+    });
+    expect(captured?.document).toEqual({
+      id: "doc-id-9",
+      caption: "receipt",
+      filename: "receipt.pdf",
+    });
+  });
+
+  it("sends audio by mediaId with NO caption and NO filename", async () => {
+    await sendMediaMessage({
+      phoneNumberId: BASE.phoneNumberId,
+      accessToken: BASE.accessToken,
+      to: BASE.to,
+      kind: "audio",
+      mediaId: "audio-id-7",
+      caption: "dropped",
+      filename: "voice.ogg",
+    });
+    expect(captured?.audio).toEqual({ id: "audio-id-7" });
+  });
 });

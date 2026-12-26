@@ -5,6 +5,8 @@ export type InboundRoute =
   | 'first_inbound_message'
   | 'keyword_automation'
   | 'general_fallback'
+  | 'agent_relay'
+  | 'customer_relay'
 
 export interface InboundRouteFacts {
   hasActiveFlow: boolean

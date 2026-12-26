@@ -8,6 +8,7 @@ const h = vi.hoisted(() => ({
   retrieveKnowledge: vi.fn(),
   generateReply: vi.fn(),
   engineSendText: vi.fn(),
+  startRelayHandoff: vi.fn(async () => ({ outcome: 'active' as const, sessionId: 's1' })),
   state: {
     conv: null as Record<string, unknown> | null,
     autoResponders: [] as { id: string }[],
@@ -22,6 +23,7 @@ vi.mock('./context', () => ({ buildConversationContext: h.buildConversationConte
 vi.mock('./knowledge', () => ({ retrieveKnowledge: h.retrieveKnowledge }))
 vi.mock('./generate', () => ({ generateReply: h.generateReply }))
 vi.mock('@/lib/flows/meta-send', () => ({ engineSendText: h.engineSendText }))
+vi.mock('@/lib/handoff/relay-service', () => ({ startRelayHandoff: h.startRelayHandoff }))
 vi.mock('./admin-client', () => ({
   supabaseAdmin: () => ({
     from: (table: string) => {
@@ -97,6 +99,7 @@ beforeEach(() => {
   h.retrieveKnowledge.mockResolvedValue([])
   h.generateReply.mockResolvedValue({ text: 'Hello!', handoff: false })
   h.engineSendText.mockResolvedValue({ whatsapp_message_id: 'm1' })
+  h.startRelayHandoff.mockClear()
 })
 
 describe('dispatchInboundToAiReply — eligibility gates', () => {
@@ -212,16 +215,18 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
 })
 
 describe('dispatchInboundToAiReply — handoff', () => {
-  it('disables auto-reply and does not send on handoff', async () => {
+  it('delegates to startRelayHandoff and does not send on handoff', async () => {
     h.generateReply.mockResolvedValue({ text: '', handoff: true })
     await dispatchInboundToAiReply(ARGS)
     expect(h.engineSendText).not.toHaveBeenCalled()
-    expect(h.state.updatePayload).toEqual({
-      status: 'pending',
-      handling_mode: 'human',
-      ai_autoreply_disabled: true,
-    })
-    expect(h.state.rpcCalls).toHaveLength(1)
-    expect(h.state.rpcCalls[0].name).toBe('create_handoff_notification')
+    expect(h.startRelayHandoff).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountId: 'acct-1',
+        conversationId: 'conv-1',
+        triggeringText: 'hi',
+        note: 'AI assistant requested human hand-off',
+      }),
+    )
+    expect(h.state.rpcCalls).toHaveLength(0)
   })
 })

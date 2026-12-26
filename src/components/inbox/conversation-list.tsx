@@ -9,7 +9,7 @@ import {
 } from "@/lib/inbox/conversations";
 import { cn } from "@/lib/utils";
 import type { Conversation, ConversationStatus, Tag } from "@/types";
-import { Search, ChevronDown, X, Bot, UserRound } from "lucide-react";
+import { Search, ChevronDown, X, Bot, UserRound, Headset } from "lucide-react";
 import { getEffectiveHandler } from "@/lib/inbox/handling-mode";
 import { formatDistanceToNow } from "date-fns";
 import { Input } from "@/components/ui/input";
@@ -35,6 +35,8 @@ interface ConversationListProps {
    * list catches up on any events sent while the WS was disconnected
    * or the tab was throttled. Optional so existing callers keep working.
    */
+  /** Conversations with an open WhatsApp agent relay session (shows headset icon). */
+  openRelayConversationIds?: Set<string>;
   resyncToken?: number;
 }
 
@@ -82,6 +84,7 @@ export function ConversationList({
   onSelect,
   conversations,
   onConversationsLoaded,
+  openRelayConversationIds,
   resyncToken = 0,
 }: ConversationListProps) {
   const [search, setSearch] = useState("");
@@ -568,6 +571,7 @@ export function ConversationList({
                 onSelect={handleSelect}
                 numberLabel={whatsappNumbers.length > 1 ? numbersMap.get(conv.whatsapp_config_id)?.label : undefined}
                 numberColor={whatsappNumbers.length > 1 ? numberColorsMap.get(conv.whatsapp_config_id) : undefined}
+                hasOpenRelay={Boolean(openRelayConversationIds?.has(conv.id))}
               />
             ))}
           </div>
@@ -583,6 +587,7 @@ interface ConversationItemProps {
   onSelect: (conversation: Conversation) => void;
   numberLabel?: string;
   numberColor?: NumberColorStyle;
+  hasOpenRelay?: boolean;
 }
 
 function ConversationItem({
@@ -591,6 +596,7 @@ function ConversationItem({
   onSelect,
   numberLabel,
   numberColor,
+  hasOpenRelay,
 }: ConversationItemProps) {
   const contact = conversation.contact;
   const displayName = contact?.name || contact?.phone || "Unknown";
@@ -674,8 +680,13 @@ function ConversationItem({
                 {conversation.unread_count}
               </span>
             )}
-            {/* AI/Human handler indicator — who is expected to reply. */}
-            {getEffectiveHandler(conversation) === "ai" ? (
+            {/* Handler indicator — headset icon for open WhatsApp relay, else AI/Human. */}
+            {hasOpenRelay ? (
+              <Headset
+                className="h-3 w-3 shrink-0 text-emerald-500"
+                aria-label="WhatsApp relay active"
+              />
+            ) : getEffectiveHandler(conversation) === "ai" ? (
               <Bot
                 className="h-3 w-3 shrink-0 text-primary"
                 aria-label="Handled by AI"
