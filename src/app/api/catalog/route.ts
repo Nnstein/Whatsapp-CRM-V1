@@ -74,6 +74,14 @@ export async function POST(request: Request) {
 
     const sku = typeof body.sku === 'string' ? body.sku.trim() || null : null;
     const quantity = typeof body.quantity === 'string' && body.quantity.trim() ? body.quantity.trim() : 'Infinite';
+    const rawSalePrice = body.sale_price != null && body.sale_price !== '' ? Number(body.sale_price) : null;
+    const salePrice = rawSalePrice != null && Number.isFinite(rawSalePrice) && rawSalePrice >= 0 ? rawSalePrice : null;
+    const variants = Array.isArray(body.variants) ? body.variants : [];
+    const images = Array.isArray(body.images)
+      ? body.images.filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
+      : typeof body.image_url === 'string' && body.image_url.trim()
+        ? [body.image_url.trim()]
+        : [];
 
     const { data: product, error } = await supabase
       .from('catalog_products')
@@ -84,11 +92,13 @@ export async function POST(request: Request) {
         name,
         description: typeof body.description === 'string' ? body.description.trim() || null : null,
         price,
+        sale_price: salePrice,
         currency,
         quantity,
-        image_url: typeof body.image_url === 'string' ? body.image_url.trim() || null : null,
-        images: Array.isArray(body.images) ? body.images : typeof body.image_url === 'string' && body.image_url.trim() ? [body.image_url.trim()] : [],
-        variants: Array.isArray(body.variants) ? body.variants : [],
+        image_url: typeof body.image_url === 'string' ? body.image_url.trim() || null : images[0] ?? null,
+        images,
+        has_variants: variants.length > 0,
+        variants,
         tags: Array.isArray(body.tags) ? body.tags.filter((t): t is string => typeof t === 'string') : [],
         categories: Array.isArray(body.categories) ? body.categories.filter((c): c is string => typeof c === 'string') : [],
         is_active: body.is_active !== false,

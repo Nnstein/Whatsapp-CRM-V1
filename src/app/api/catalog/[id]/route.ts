@@ -45,6 +45,15 @@ export async function PUT(
       if (!Number.isFinite(p) || p < 0) return bad("'price' must be a non-negative number");
       updates.price = p;
     }
+    if ('sale_price' in body) {
+      if (body.sale_price === null || body.sale_price === '') {
+        updates.sale_price = null;
+      } else {
+        const sp = typeof body.sale_price === 'number' ? body.sale_price : parseFloat(String(body.sale_price));
+        if (!Number.isFinite(sp) || sp < 0) return bad("'sale_price' must be a non-negative number");
+        updates.sale_price = sp;
+      }
+    }
     if ('sku' in body) {
       updates.sku = typeof body.sku === 'string' ? body.sku.trim() || null : null;
     }
@@ -55,7 +64,13 @@ export async function PUT(
     if ('image_url' in body) {
       updates.image_url = typeof body.image_url === 'string' ? body.image_url.trim() || null : null;
     }
-    if (Array.isArray(body.variants)) updates.variants = body.variants;
+    if (Array.isArray(body.images)) {
+      updates.images = body.images.filter((u): u is string => typeof u === 'string' && u.trim().length > 0);
+    }
+    if (Array.isArray(body.variants)) {
+      updates.variants = body.variants;
+      updates.has_variants = body.variants.length > 0;
+    }
     if (Array.isArray(body.tags)) {
       updates.tags = body.tags.filter((t): t is string => typeof t === 'string');
     }
