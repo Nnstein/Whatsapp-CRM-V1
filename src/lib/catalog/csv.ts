@@ -6,6 +6,15 @@
  */
 
 import { isXlsxBuffer, parseXlsxRows } from './xlsx';
+import {
+  cleanHtmlDescription,
+  isCorruptedText,
+  normalizeLanguageCode,
+  type ProductTranslations,
+  type VariantTranslations,
+} from './i18n';
+
+export { cleanHtmlDescription, isCorruptedText };
 
 export interface CatalogVariant {
   label: string;
@@ -16,6 +25,7 @@ export interface CatalogVariant {
   image_url?: string | null;
   price_modifier?: number;
   option_name?: string;
+  translations?: VariantTranslations;
 }
 
 export interface ParsedCsvProduct {
@@ -37,45 +47,7 @@ export interface ParsedCsvProduct {
   variants: CatalogVariant[];
   tags: string[];
   is_active?: boolean;
-}
-
-/**
- * Detect text mangled by Excel/ANSI export (e.g. "???? ?????" or replacement chars).
- */
-export function isCorruptedText(value: string): boolean {
-  const trimmed = value.trim();
-  if (!trimmed) return true;
-  if (!/[?\uFFFD]/.test(trimmed)) return false;
-  // Strip question marks, replacement chars, whitespace, and punctuation.
-  const remaining = trimmed.replace(/[?\uFFFD\s\-_.,:;'"()[\]{}/\\|!@#$%^&*+=<>~`]/g, '');
-  return remaining.length === 0;
-}
-
-/**
- * Strip HTML tags from Zid rich descriptions while keeping readable spacing.
- */
-export function cleanHtmlDescription(raw: string): string | null {
-  if (!raw) return null;
-  const normalized = raw
-    .replace(/<li[^>]*>/gi, '\n• ')
-    .replace(/<\/(p|div|li|tr|h[1-6]|ul|ol|article)>/gi, '\n')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&#x27;/gi, "'")
-    .replace(/\r\n?/g, '\n')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n[ \t]+/g, '\n')
-    .replace(/[ \t]{2,}/g, ' ')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-
-  if (!normalized || isCorruptedText(normalized)) return null;
-  return normalized;
+  translations?: ProductTranslations;
 }
 
 /**
@@ -265,10 +237,17 @@ function uniqueStrings(items: string[]): string[] {
 
 /**
  * Parses a 2D spreadsheet matrix (from CSV or XLSX) into structured product objects.
- * Handles Zid format parent rows (has_variants=Yes) and child variant rows.
+ * Handles Zid format parent rows (has_variants=Yes) and child variant rows,
+ * capturing bilingual (`en` & `ar`) translations when columns exist.
  */
-export function parseCatalogRows(rows: string[][]): ParsedCsvProduct[] {
+export function parseCatalogRows(
+  rows: string[][],
+  options?: { preferredLanguage?: string },
+): ParsedCsvProduct[] {
   if (rows.length < 2) return [];
+
+  const preferredLang = normalizeLanguageCode(options?.preferredLanguage);
+  const preferAr = preferredLang === 'ar';
 
   const headerIndex = new Map<string, number>();
   rows[0].forEach((rawHeader, idx) => {
@@ -308,24 +287,24 @@ export function parseCatalogRows(rows: string[][]): ParsedCsvProduct[] {
     const hasVariants = ['yes', 'true', '1'].includes(hasVariantsRaw);
     const isExplicitStandalone = ['no', 'false', '0'].includes(hasVariantsRaw);
 
-    const rawName = getCleanText(row, ['name_en', 'name', 'title', 'product_name', 'name_ar']);
+    const nameEn = getCleanText(row, ['name_en']);
+    const nameAr = getCleanText(row, ['name_ar']);
+    const nameGeneric = getCleanText(row, ['name', 'title', 'product_name']);
+    const rawName = preferAr
+      ? nameAr || nameGeneric || nameEn
+      : nameEn || nameGeneric || nameAr;
     const name = rawName || `Product ${sku || i}`;
 
-    const descriptionCandidates = [
-      'description_en',
-      'description',
-      'short_description_en',
-      'description_ar',
-      'short_description_ar',
-    ];
-    let description: string | null = null;
-    for (const alias of descriptionCandidates) {
-      const cleaned = cleanHtmlDescription(getCol(row, [alias]));
-      if (cleaned) {
-        description = cleaned;
-        break;
-      }
-    }
+    const descEn =
+      cleanHtmlDescription(getCol(row, ['description_en'])) ??
+      cleanHtmlDescription(getCol(row, ['short_description_en']));
+    const descAr =
+      cleanHtmlDescription(getCol(row, ['description_ar'])) ??
+      cleanHtmlDescription(getCol(row, ['short_description_ar']));
+    const descGeneric = cleanHtmlDescription(getCol(row, ['description']));
+    const description = preferAr
+      ? descAr ?? descGeneric ?? descEn ?? null
+      : descEn ?? descGeneric ?? descAr ?? null;
 
     const quantityRaw = getCol(row, ['quantity', 'stock']);
     const quantity = quantityRaw || 'Infinite';
@@ -334,8 +313,37 @@ export function parseCatalogRows(rows: string[][]): ParsedCsvProduct[] {
     const salePrice = parseOptionalNumber(getCol(row, ['sale_price']));
     const cost = parseOptionalNumber(getCol(row, ['cost']));
 
-    const categoriesRaw = getCol(row, ['categories_en', 'categories', 'categories_ar']);
-    const categories = parseCategories(categoriesRaw);
+    const catsEn = parseCategories(getCol(row, ['categories_en']));
+    const catsAr = parseCategories(getCol(row, ['categories_ar']));
+    const catsGeneric = parseCategories(getCol(row, ['categories']));
+    const categories = preferAr
+      ? catsAr.length > 0
+        ? catsAr
+        : catsGeneric.length > 0
+          ? catsGeneric
+          : catsEn
+      : catsEn.length > 0
+        ? catsEn
+        : catsGeneric.length > 0
+          ? catsGeneric
+          : catsAr;
+
+    const translations: ProductTranslations = {};
+    if (nameEn || descEn || catsEn.length > 0) {
+      translations.en = {
+        ...(nameEn ? { name: nameEn } : {}),
+        ...(descEn ? { description: descEn } : {}),
+        ...(catsEn.length > 0 ? { categories: catsEn } : {}),
+      };
+    }
+    if (nameAr || descAr || catsAr.length > 0) {
+      translations.ar = {
+        ...(nameAr ? { name: nameAr } : {}),
+        ...(descAr ? { description: descAr } : {}),
+        ...(catsAr.length > 0 ? { categories: catsAr } : {}),
+      };
+    }
+    const hasTranslations = Object.keys(translations).length > 0;
 
     const keywordsRaw = getCol(row, ['keywords', 'tags']);
     const tags = uniqueStrings([...categories, ...parseTags(keywordsRaw)]);
@@ -351,19 +359,45 @@ export function parseCatalogRows(rows: string[][]): ParsedCsvProduct[] {
       getCol(row, ['published', 'is_active', 'active', 'status']),
     );
 
+    const pickOptionText = (enKey: string, genericKey: string, arKey: string) =>
+      preferAr
+        ? getCleanText(row, [arKey, genericKey, enKey])
+        : getCleanText(row, [enKey, genericKey, arKey]);
+
     const optionNames = [
-      getCleanText(row, ['option1_name_en', 'option1_name', 'option1_name_ar']),
-      getCleanText(row, ['option2_name_en', 'option2_name', 'option2_name_ar']),
-      getCleanText(row, ['option3_name_en', 'option3_name', 'option3_name_ar']),
+      pickOptionText('option1_name_en', 'option1_name', 'option1_name_ar'),
+      pickOptionText('option2_name_en', 'option2_name', 'option2_name_ar'),
+      pickOptionText('option3_name_en', 'option3_name', 'option3_name_ar'),
     ].filter(Boolean);
     const optionName = optionNames.join(' / ') || undefined;
 
-    const optionValues = [
-      getCleanText(row, ['option1_value_en', 'option1_value', 'option1_value_ar']),
-      getCleanText(row, ['option2_value_en', 'option2_value', 'option2_value_ar']),
-      getCleanText(row, ['option3_value_en', 'option3_value', 'option3_value_ar']),
+    const optionValuesEn = [
+      getCleanText(row, ['option1_value_en']),
+      getCleanText(row, ['option2_value_en']),
+      getCleanText(row, ['option3_value_en']),
     ].filter(Boolean);
-    const combinedVariantValue = optionValues.join(' / ');
+    const optionValuesAr = [
+      getCleanText(row, ['option1_value_ar']),
+      getCleanText(row, ['option2_value_ar']),
+      getCleanText(row, ['option3_value_ar']),
+    ].filter(Boolean);
+    const optionValuesGeneric = [
+      getCleanText(row, ['option1_value']),
+      getCleanText(row, ['option2_value']),
+      getCleanText(row, ['option3_value']),
+    ].filter(Boolean);
+
+    const combinedVariantEn = optionValuesEn.join(' / ');
+    const combinedVariantAr = optionValuesAr.join(' / ');
+    const combinedVariantGeneric = optionValuesGeneric.join(' / ');
+    const combinedVariantValue = preferAr
+      ? combinedVariantAr || combinedVariantGeneric || combinedVariantEn
+      : combinedVariantEn || combinedVariantGeneric || combinedVariantAr;
+
+    const variantTranslations: VariantTranslations = {};
+    if (combinedVariantEn) variantTranslations.en = combinedVariantEn;
+    if (combinedVariantAr) variantTranslations.ar = combinedVariantAr;
+    const hasVariantTranslations = Object.keys(variantTranslations).length > 0;
 
     // Case 1: Parent Product Row (has_variants = Yes)
     if (hasVariants) {
@@ -385,6 +419,7 @@ export function parseCatalogRows(rows: string[][]): ParsedCsvProduct[] {
         variants: [],
         tags,
         is_active: isActive,
+        ...(hasTranslations ? { translations } : {}),
       };
       products.push(currentParent);
       continue;
@@ -421,6 +456,7 @@ export function parseCatalogRows(rows: string[][]): ParsedCsvProduct[] {
         image_url: mainImageUrl,
         price_modifier: effectivePrice - currentParent.price,
         ...(currentParent.option_name ? { option_name: currentParent.option_name } : {}),
+        ...(hasVariantTranslations ? { translations: variantTranslations } : {}),
       });
 
       // Only backfill the parent cover image if the parent itself had none.
@@ -461,11 +497,13 @@ export function parseCatalogRows(rows: string[][]): ParsedCsvProduct[] {
               image_url: mainImageUrl,
               price_modifier: 0,
               ...(optionName ? { option_name: optionName } : {}),
+              ...(hasVariantTranslations ? { translations: variantTranslations } : {}),
             },
           ]
         : [],
       tags,
       is_active: isActive,
+      ...(hasTranslations ? { translations } : {}),
     });
   }
 
@@ -475,8 +513,11 @@ export function parseCatalogRows(rows: string[][]): ParsedCsvProduct[] {
 /**
  * Parses raw CSV content into structured product objects.
  */
-export function parseCatalogCsv(csvContent: string): ParsedCsvProduct[] {
-  return parseCatalogRows(parseCsvRows(csvContent));
+export function parseCatalogCsv(
+  csvContent: string,
+  options?: { preferredLanguage?: string },
+): ParsedCsvProduct[] {
+  return parseCatalogRows(parseCsvRows(csvContent), options);
 }
 
 /**
@@ -486,11 +527,12 @@ export function parseCatalogCsv(csvContent: string): ParsedCsvProduct[] {
 export function parseCatalogFile(
   bytes: Uint8Array,
   filename?: string,
+  options?: { preferredLanguage?: string },
 ): ParsedCsvProduct[] {
   if (isXlsxBuffer(bytes, filename)) {
-    return parseCatalogRows(parseXlsxRows(bytes));
+    return parseCatalogRows(parseXlsxRows(bytes), options);
   }
-  return parseCatalogCsv(decodeCsvBuffer(bytes));
+  return parseCatalogCsv(decodeCsvBuffer(bytes), options);
 }
 
 function escapeCsvCell(value: string | number | null | undefined): string {

@@ -137,11 +137,100 @@ describe('zidAdapter — fetchProducts', () => {
     });
     expect(products[1]).toMatchObject({
       externalId: 'prod-2',
-      name: 'مسودة',
+      name: 'Draft Item',
       description: null,
       price: 55.5,
       imageUrl: null,
       isActive: false,
+      translations: {
+        en: { name: 'Draft Item' },
+        ar: { name: 'مسودة' },
+      },
+    });
+  });
+
+  it('respects preferredLanguage=ar, strips HTML descriptions, and extracts rich metadata', async () => {
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          results: [
+            {
+              id: 'prod-3',
+              sku: 'BR-01',
+              name: { ar: 'فرشاة الأساس', en: 'Foundation Brush' },
+              description: {
+                ar: '<p style="margin:6px 0px">فرشاة ناعمة<br/>لتغطية مثالية</p>',
+                en: '<p style="margin:6px 0px">Soft &amp; dense bristles</p>',
+              },
+              price: 10,
+              sale_price: 8.5,
+              currency: 'KWD',
+              is_infinite: false,
+              quantity: 14,
+              is_draft: false,
+              images: [
+                { image: { full_size: 'https://media.zid.store/1.jpg' } },
+                { image: { full_size: 'https://media.zid.store/2.jpg' } },
+              ],
+              categories: [{ name: { ar: 'الفرش', en: 'Brushes' } }],
+              variants: [
+                {
+                  id: 'v-1',
+                  sku: 'BR-01-S',
+                  name: { ar: 'صغير', en: 'Small' },
+                  price: 10,
+                  sale_price: 8,
+                  quantity: 5,
+                },
+              ],
+            },
+          ],
+          next: null,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const products = await zidAdapter.fetchProducts!(credentials, { preferredLanguage: 'ar' });
+
+    expect(fetchMock.mock.calls[0][1]?.headers).toMatchObject({ 'Accept-Language': 'ar' });
+    expect(products).toHaveLength(1);
+    expect(products[0]).toMatchObject({
+      externalId: 'prod-3',
+      sku: 'BR-01',
+      name: 'فرشاة الأساس',
+      description: 'فرشاة ناعمة\nلتغطية مثالية',
+      price: 10,
+      salePrice: 8.5,
+      currency: 'KWD',
+      quantity: '14',
+      imageUrl: 'https://media.zid.store/1.jpg',
+      images: ['https://media.zid.store/1.jpg', 'https://media.zid.store/2.jpg'],
+      categories: ['الفرش'],
+      tags: ['الفرش'],
+      variants: [
+        {
+          label: 'صغير',
+          sku: 'BR-01-S',
+          price: 10,
+          sale_price: 8,
+          quantity: '5',
+          priceModifier: 0,
+          translations: { ar: 'صغير', en: 'Small' },
+        },
+      ],
+      translations: {
+        ar: {
+          name: 'فرشاة الأساس',
+          description: 'فرشاة ناعمة\nلتغطية مثالية',
+          categories: ['الفرش'],
+        },
+        en: {
+          name: 'Foundation Brush',
+          description: 'Soft & dense bristles',
+          categories: ['Brushes'],
+        },
+      },
     });
   });
 

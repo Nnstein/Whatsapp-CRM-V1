@@ -24,9 +24,18 @@ import {
   X,
   Eye,
   EyeOff,
+  Globe,
 } from "lucide-react";
 import { uploadAccountMedia } from "@/lib/storage/upload-media";
 import type { CatalogVariant } from "@/lib/catalog/csv";
+import {
+  CATALOG_LANGUAGE_OPTIONS,
+  DEFAULT_CATALOG_LANGUAGE,
+  normalizeLanguageCode,
+  resolveLocalizedProduct,
+  resolveLocalizedVariantLabel,
+  type ProductTranslations,
+} from "@/lib/catalog/i18n";
 
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -73,6 +82,7 @@ export interface CatalogProduct {
   meta_product_id?: string | null;
   meta_retailer_id?: string | null;
   meta_catalog_id?: string | null;
+  translations?: ProductTranslations;
   created_at: string;
   updated_at: string;
 }
@@ -102,7 +112,9 @@ export function CatalogManager() {
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
 
-  // View, search, sort & pagination state
+  // View, language, search, sort & pagination state
+  const [displayLanguage, setDisplayLanguage] = useState(DEFAULT_CATALOG_LANGUAGE);
+  const [savingLanguage, setSavingLanguage] = useState(false);
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const [statusFilter, setStatusFilter] = useState<"all" | "active" | "hidden">("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -130,6 +142,24 @@ export function CatalogManager() {
 
   const activeCurrency = defaultCurrency || "SAR";
 
+  const languageOptions = (() => {
+    const known = new Map<string, string>();
+    for (const opt of CATALOG_LANGUAGE_OPTIONS) {
+      known.set(opt.code, opt.label);
+    }
+    for (const p of products) {
+      if (p.translations && typeof p.translations === "object") {
+        for (const code of Object.keys(p.translations)) {
+          const norm = normalizeLanguageCode(code);
+          if (!known.has(norm)) {
+            known.set(norm, norm.toUpperCase());
+          }
+        }
+      }
+    }
+    return Array.from(known.entries()).map(([code, label]) => ({ code, label }));
+  })();
+
   const activeCount = products.filter((p) => p.is_active).length;
   const hiddenCount = products.filter((p) => !p.is_active).length;
 
@@ -139,17 +169,39 @@ export function CatalogManager() {
 
     if (!searchQuery.trim()) return true;
     const q = searchQuery.toLowerCase().trim();
+    const resolved = resolveLocalizedProduct(p, displayLanguage);
+
+    const matchesTranslations =
+      p.translations && typeof p.translations === "object"
+        ? Object.values(p.translations).some(
+            (t) =>
+              t &&
+              ((typeof t.name === "string" && t.name.toLowerCase().includes(q)) ||
+                (typeof t.description === "string" &&
+                  t.description.toLowerCase().includes(q)) ||
+                (Array.isArray(t.categories) &&
+                  t.categories.some((c) => c.toLowerCase().includes(q)))),
+          )
+        : false;
+
     return (
+      resolved.name.toLowerCase().includes(q) ||
       p.name.toLowerCase().includes(q) ||
       (p.sku && p.sku.toLowerCase().includes(q)) ||
+      (resolved.description && resolved.description.toLowerCase().includes(q)) ||
       (p.description && p.description.toLowerCase().includes(q)) ||
       (p.tags && p.tags.some((t) => t.toLowerCase().includes(q))) ||
-      (p.categories && p.categories.some((c) => c.toLowerCase().includes(q))) ||
+      (resolved.categories.some((c) => c.toLowerCase().includes(q))) ||
+      matchesTranslations ||
       (p.variants &&
         p.variants.some(
           (v) =>
             v.label?.toLowerCase().includes(q) ||
-            v.sku?.toLowerCase().includes(q),
+            v.sku?.toLowerCase().includes(q) ||
+            (v.translations &&
+              Object.values(v.translations).some((tv) =>
+                tv.toLowerCase().includes(q),
+              )),
         ))
     );
   });
@@ -157,9 +209,13 @@ export function CatalogManager() {
   const sortedProducts = [...filteredProducts].sort((a, b) => {
     switch (sortOption) {
       case "name-asc":
-        return a.name.localeCompare(b.name);
+        return resolveLocalizedProduct(a, displayLanguage).name.localeCompare(
+          resolveLocalizedProduct(b, displayLanguage).name,
+        );
       case "name-desc":
-        return b.name.localeCompare(a.name);
+        return resolveLocalizedProduct(b, displayLanguage).name.localeCompare(
+          resolveLocalizedProduct(a, displayLanguage).name,
+        );
       case "price-asc":
         return (a.sale_price ?? a.price) - (b.sale_price ?? b.price);
       case "price-desc":
@@ -224,9 +280,58 @@ export function CatalogManager() {
       if (res.ok) {
         const data = await res.json();
         setPaymentInstructions(data.account?.payment_instructions || "");
+        if (data.account?.default_language) {
+          setDisplayLanguage(normalizeLanguageCode(data.account.default_language));
+        }
       }
     } catch (err) {
       console.error("Failed to load account details:", err);
+    }
+  }
+
+  async function handleLanguageChange(nextRawLang: string) {
+    const nextLang = normalizeLanguageCode(nextRawLang);
+    setDisplayLanguage(nextLang);
+    if (!canEditSettings) return;
+
+    setSavingLanguage(true);
+    try {
+      const res = await fetch("/api/catalog/language", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ language: nextLang }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to update catalog language");
+      }
+
+      const label =
+        languageOptions.find((o) => o.code === nextLang)?.label || nextLang.toUpperCase();
+      if (data.migration_pending) {
+        toast.info(
+          `Previewing catalog in ${label}. Run migration 055_multilingual_catalog.sql to save this preference.`,
+        );
+      } else if (
+        Number(data.total_products ?? 0) > 0 &&
+        Number(data.has_translations_count ?? 0) === 0
+      ) {
+        toast.success(
+          `Catalog language set to ${label}. Re-sync your connected store once to load translations for existing products.`,
+        );
+      } else {
+        toast.success(`Catalog language set to ${label}`);
+      }
+
+      if (Number(data.updated_count ?? 0) > 0) {
+        fetchProducts();
+      }
+    } catch (err: unknown) {
+      toast.error(
+        err instanceof Error ? err.message : "Failed to update catalog language",
+      );
+    } finally {
+      setSavingLanguage(false);
     }
   }
 
@@ -287,10 +392,11 @@ export function CatalogManager() {
   }
 
   function openEditModal(p: CatalogProduct) {
+    const resolved = resolveLocalizedProduct(p, displayLanguage);
     setEditingProduct(p);
     setFormSku(p.sku || "");
-    setFormName(p.name);
-    setFormDesc(p.description || "");
+    setFormName(resolved.name);
+    setFormDesc(resolved.description || "");
     setFormPrice(String(p.price));
     setFormSalePrice(p.sale_price != null ? String(p.sale_price) : "");
     setFormQuantity(p.quantity || "Infinite");
@@ -303,7 +409,7 @@ export function CatalogManager() {
     );
     setNewImageUrl("");
     setFormTags((p.tags || []).join(", "));
-    setFormCategories((p.categories || []).join(", "));
+    setFormCategories(resolved.categories.join(", "));
     const existingVars = Array.isArray(p.variants) ? p.variants : [];
     setFormOptionName(
       existingVars.find((v) => v.option_name)?.option_name || "Color",
@@ -481,8 +587,27 @@ export function CatalogManager() {
         ...(optName || v.option_name
           ? { option_name: optName || v.option_name }
           : {}),
+        ...(v.translations
+          ? {
+              translations: {
+                ...v.translations,
+                [displayLanguage]: label,
+              },
+            }
+          : {}),
       });
     }
+
+    const mergedTranslations: ProductTranslations = {
+      ...(editingProduct?.translations && typeof editingProduct.translations === "object"
+        ? editingProduct.translations
+        : {}),
+      [displayLanguage]: {
+        name: formName.trim(),
+        description: formDesc.trim() || null,
+        categories: parsedCategories,
+      },
+    };
 
     const payload = {
       sku: formSku.trim() || null,
@@ -497,6 +622,7 @@ export function CatalogManager() {
       tags: parsedTags,
       categories: parsedCategories,
       variants: parsedVariants,
+      translations: mergedTranslations,
     };
 
     try {
@@ -694,6 +820,29 @@ export function CatalogManager() {
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <div
+              className="inline-flex items-center gap-1.5 rounded-md border border-input bg-background px-2 h-8"
+              title="Preferred catalog display & sync language"
+            >
+              {savingLanguage ? (
+                <Loader2 className="size-3.5 animate-spin text-muted-foreground" />
+              ) : (
+                <Globe className="size-3.5 text-muted-foreground" />
+              )}
+              <select
+                aria-label="Catalog display language"
+                className="bg-transparent text-xs outline-none cursor-pointer"
+                value={displayLanguage}
+                disabled={savingLanguage}
+                onChange={(e) => handleLanguageChange(e.target.value)}
+              >
+                {languageOptions.map((opt) => (
+                  <option key={opt.code} value={opt.code}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
             <Button
               variant="outline"
               size="sm"
@@ -981,6 +1130,7 @@ export function CatalogManager() {
                 </thead>
                 <tbody className="divide-y">
                   {paginatedProducts.map((p) => {
+                    const resolved = resolveLocalizedProduct(p, displayLanguage);
                     const variantList = Array.isArray(p.variants) ? p.variants : [];
                     const isExpanded = expandedIds.has(p.id);
                     const isSelected = selectedIds.has(p.id);
@@ -996,7 +1146,7 @@ export function CatalogManager() {
                               <Checkbox
                                 checked={isSelected}
                                 onCheckedChange={() => toggleSelect(p.id)}
-                                aria-label={`Select ${p.name}`}
+                                aria-label={`Select ${resolved.name}`}
                               />
                             </td>
                           )}
@@ -1005,7 +1155,7 @@ export function CatalogManager() {
                               {p.image_url ? (
                                 <img
                                   src={p.image_url}
-                                  alt={p.name}
+                                  alt={resolved.name}
                                   className="size-9 rounded object-cover border shrink-0"
                                 />
                               ) : (
@@ -1014,12 +1164,18 @@ export function CatalogManager() {
                                 </div>
                               )}
                               <div className="min-w-0">
-                                <span className="font-semibold text-foreground line-clamp-1">
-                                  {p.name}
+                                <span
+                                  dir="auto"
+                                  className="font-semibold text-foreground line-clamp-1"
+                                >
+                                  {resolved.name}
                                 </span>
-                                {p.description && (
-                                  <span className="text-[10px] text-muted-foreground line-clamp-1 block">
-                                    {p.description}
+                                {resolved.description && (
+                                  <span
+                                    dir="auto"
+                                    className="text-[10px] text-muted-foreground line-clamp-1 block"
+                                  >
+                                    {resolved.description}
                                   </span>
                                 )}
                                 {variantList.length > 0 && (
@@ -1127,6 +1283,10 @@ export function CatalogManager() {
                                   </thead>
                                   <tbody className="divide-y">
                                     {variantList.map((v, idx) => {
+                                      const vLabel = resolveLocalizedVariantLabel(
+                                        v,
+                                        displayLanguage,
+                                      );
                                       const vPrice =
                                         v.price != null
                                           ? v.price
@@ -1138,7 +1298,7 @@ export function CatalogManager() {
                                               {v.image_url ? (
                                                 <img
                                                   src={v.image_url}
-                                                  alt={v.label}
+                                                  alt={vLabel}
                                                   className="size-6 rounded object-cover border"
                                                 />
                                               ) : (
@@ -1146,8 +1306,11 @@ export function CatalogManager() {
                                                   <ImageIcon className="size-3" />
                                                 </div>
                                               )}
-                                              <span className="font-medium text-foreground">
-                                                {v.label}
+                                              <span
+                                                dir="auto"
+                                                className="font-medium text-foreground"
+                                              >
+                                                {vLabel}
                                               </span>
                                             </div>
                                           </td>
@@ -1199,6 +1362,7 @@ export function CatalogManager() {
             /* Tiles / Grid View */
             <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               {paginatedProducts.map((p) => {
+                const resolved = resolveLocalizedProduct(p, displayLanguage);
                 const variantList = Array.isArray(p.variants) ? p.variants : [];
                 const isSelected = selectedIds.has(p.id);
                 const visibleVariants = variantList.slice(0, 4);
@@ -1224,14 +1388,14 @@ export function CatalogManager() {
                             <Checkbox
                               checked={isSelected}
                               onCheckedChange={() => toggleSelect(p.id)}
-                              aria-label={`Select ${p.name}`}
+                              aria-label={`Select ${resolved.name}`}
                               className="mt-0.5 shrink-0"
                             />
                           )}
                           {p.image_url ? (
                             <img
                               src={p.image_url}
-                              alt={p.name}
+                              alt={resolved.name}
                               className="size-10 rounded object-cover border shrink-0"
                             />
                           ) : (
@@ -1241,10 +1405,11 @@ export function CatalogManager() {
                           )}
                           <div className="min-w-0">
                             <h4
+                              dir="auto"
                               className="font-semibold text-sm text-foreground line-clamp-1"
-                              title={p.name}
+                              title={resolved.name}
                             >
-                              {p.name}
+                              {resolved.name}
                             </h4>
                             <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
                               {p.sale_price != null && p.sale_price < p.price ? (
@@ -1296,9 +1461,12 @@ export function CatalogManager() {
                         </div>
                       </div>
 
-                      {p.description && (
-                        <p className="text-xs text-muted-foreground line-clamp-2">
-                          {p.description}
+                      {resolved.description && (
+                        <p
+                          dir="auto"
+                          className="text-xs text-muted-foreground line-clamp-2"
+                        >
+                          {resolved.description}
                         </p>
                       )}
 
@@ -1312,9 +1480,10 @@ export function CatalogManager() {
                             {visibleVariants.map((v, i) => (
                               <span
                                 key={i}
+                                dir="auto"
                                 className="text-[10px] bg-muted px-1.5 py-0.5 rounded text-muted-foreground"
                               >
-                                {v.label}
+                                {resolveLocalizedVariantLabel(v, displayLanguage)}
                               </span>
                             ))}
                             {extraVariantsCount > 0 && (

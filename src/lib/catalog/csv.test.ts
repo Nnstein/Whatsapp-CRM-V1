@@ -94,6 +94,30 @@ TEP010,No,?????,Contour Palette,"<p>Hidden palette</p>",Infinite,"[Face]",No,,,1
     const withBom = new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode('sku,name_en\nA,كريم')]);
     expect(decodeCsvBuffer(withBom)).toBe('sku,name_en\nA,كريم');
   });
+
+  it('captures bilingual en/ar translations and honors preferredLanguage', () => {
+    const bilingualCsv = `sku,has_variants,name_ar,name_en,description_ar,description_en,categories_ar,categories_en,option1_name_ar,option1_name_en,option1_value_ar,option1_value_en,price
+MF,Yes,كريم أساس معدني,Mineral Foundation,<p>وصف عربي</p>,<p>English desc</p>,"[الوجه]","[Face]",اللون,Color,,13.5
+MF01,,كريم أساس معدني - عاجي,Mineral Foundation - Ivory,<p>وصف عربي</p>,<p>English desc</p>,,,اللون,Color,عاجي,Ivory,13.5
+`;
+
+    const enProducts = parseCatalogCsv(bilingualCsv, { preferredLanguage: 'en' });
+    expect(enProducts[0].name).toBe('Mineral Foundation');
+    expect(enProducts[0].description).toBe('English desc');
+    expect(enProducts[0].categories).toEqual(['Face']);
+    expect(enProducts[0].translations).toEqual({
+      en: { name: 'Mineral Foundation', description: 'English desc', categories: ['Face'] },
+      ar: { name: 'كريم أساس معدني', description: 'وصف عربي', categories: ['الوجه'] },
+    });
+    expect(enProducts[0].variants[0].label).toBe('Ivory');
+    expect(enProducts[0].variants[0].translations).toEqual({ en: 'Ivory', ar: 'عاجي' });
+
+    const arProducts = parseCatalogCsv(bilingualCsv, { preferredLanguage: 'ar' });
+    expect(arProducts[0].name).toBe('كريم أساس معدني');
+    expect(arProducts[0].description).toBe('وصف عربي');
+    expect(arProducts[0].categories).toEqual(['الوجه']);
+    expect(arProducts[0].variants[0].label).toBe('عاجي');
+  });
 });
 
 describe('exportCatalogCsv & generateCatalogTemplateCsv', () => {

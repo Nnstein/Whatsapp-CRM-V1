@@ -4,27 +4,56 @@
  * Implements `UniversalStoreAdapter` for Zid stores using Merchant Dashboard tokens.
  */
 
-import type { UniversalStoreAdapter, NormalizedProduct, NormalizedOrderPayload } from './types';
+import type {
+  UniversalStoreAdapter,
+  NormalizedProduct,
+  NormalizedProductVariant,
+  NormalizedOrderPayload,
+} from './types';
+import {
+  cleanHtmlDescription,
+  extractLocalizedRecordMap,
+  normalizeLanguageCode,
+  pickLocalizedRecordValue,
+  type ProductTranslations,
+} from '@/lib/catalog/i18n';
 import { parseZidCredentials } from '../zid/client';
 
 const ZID_API_BASE = 'https://api.zid.sa/v1';
 
-function resolveLocalizedText(value: unknown): string | null {
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    return trimmed || null;
-  }
-  if (value && typeof value === 'object') {
-    const record = value as Record<string, unknown>;
-    const preferred = [record.ar, record.en, ...Object.values(record)];
-    for (const candidate of preferred) {
-      if (typeof candidate === 'string') {
-        const trimmed = candidate.trim();
-        if (trimmed) return trimmed;
-      }
+function extractZidImageUrls(rawImages: unknown, fallbackImage: unknown): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (url: string | null) => {
+    if (url && !seen.has(url)) {
+      seen.add(url);
+      out.push(url);
+    }
+  };
+  if (Array.isArray(rawImages)) {
+    for (const img of rawImages) {
+      push(extractZidImageUrl(img));
     }
   }
-  return null;
+  if (out.length === 0) {
+    push(extractZidImageUrl(fallbackImage));
+  }
+  return out;
+}
+
+function parseOptionalPrice(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const num = typeof value === 'number' ? value : parseFloat(String(value));
+  return Number.isFinite(num) && num >= 0 ? num : null;
+}
+
+function resolveZidQuantity(record: Record<string, unknown>): string {
+  if (record.is_infinite === true) return 'Infinite';
+  if (record.quantity !== undefined && record.quantity !== null) {
+    const str = String(record.quantity).trim();
+    if (str) return str;
+  }
+  return 'Infinite';
 }
 
 function extractZidImageUrl(img: unknown): string | null {
@@ -51,7 +80,11 @@ export const zidAdapter: UniversalStoreAdapter = {
   id: 'zid',
   label: 'Zid',
 
-  async fetchProducts(credentials: Record<string, unknown>): Promise<NormalizedProduct[]> {
+  async fetchProducts(
+    credentials: Record<string, unknown>,
+    options?: { preferredLanguage?: string },
+  ): Promise<NormalizedProduct[]> {
+    const preferredLang = normalizeLanguageCode(options?.preferredLanguage);
     const jsonStr = typeof credentials === 'string' ? credentials : JSON.stringify(credentials);
     const parsedCreds = parseZidCredentials(jsonStr);
 
@@ -74,7 +107,7 @@ export const zidAdapter: UniversalStoreAdapter = {
       Role: 'Manager',
       'Content-Type': 'application/json',
       Accept: 'application/json',
-      'Accept-Language': 'en',
+      'Accept-Language': preferredLang,
     };
     if (parsedCreds.store_id) {
       headers['Store-Id'] = parsedCreds.store_id.trim();
@@ -86,7 +119,7 @@ export const zidAdapter: UniversalStoreAdapter = {
     const PER_PAGE = 50;
     const MAX_PAGES = 20; // up to 1,000 products per sync
 
-    const rawProducts: any[] = [];
+    const rawProducts: Array<Record<string, unknown>> = [];
     for (let page = 1; page <= MAX_PAGES; page++) {
       const response = await fetch(
         `${ZID_API_BASE}/products/?page=${page}&page_size=${PER_PAGE}`,
@@ -132,53 +165,115 @@ export const zidAdapter: UniversalStoreAdapter = {
       if (pageProducts.length < PER_PAGE || body?.next === null) break;
     }
 
-    return rawProducts.map((p: any): NormalizedProduct => {
-      // Resolve localized name
-      const name = resolveLocalizedText(p.name) ?? 'Unnamed Product';
+    return rawProducts.map((p): NormalizedProduct => {
+      // Extract all localized maps so Prima stores every language Zid returns
+      const nameMap = extractLocalizedRecordMap(p.name);
+      const descMap = extractLocalizedRecordMap(p.description, cleanHtmlDescription);
+      const shortDescMap = extractLocalizedRecordMap(p.short_description, cleanHtmlDescription);
 
-      // Resolve description (fallback to short_description when description is absent/empty)
-      const description =
-        resolveLocalizedText(p.description) ?? resolveLocalizedText(p.short_description);
-
-      // Resolve price
-      const price = typeof p.price === 'number' ? p.price : parseFloat(String(p.price || '0')) || 0;
-
-      // Resolve primary image (Zid nests image URLs under images[0].image.full_size, etc.)
-      const imageUrl =
-        Array.isArray(p.images) && p.images.length > 0
-          ? extractZidImageUrl(p.images[0])
-          : extractZidImageUrl(p.image);
-
-      // Resolve variants
-      const variants: Array<{ label: string; priceModifier?: number }> = [];
-      if (Array.isArray(p.variants)) {
-        for (const v of p.variants) {
-          const vName =
-            resolveLocalizedText(v.name) ??
-            (v.id !== undefined && v.id !== null ? String(v.id) : null);
-          if (vName) variants.push({ label: vName, priceModifier: v.price ? Number(v.price) - price : 0 });
+      const categoryMaps: Array<Record<string, string>> = [];
+      const categories: string[] = [];
+      if (Array.isArray(p.categories)) {
+        for (const cat of p.categories) {
+          const catMap = extractLocalizedRecordMap(cat?.name);
+          if (Object.keys(catMap).length > 0) {
+            categoryMaps.push(catMap);
+          }
+          const cName = pickLocalizedRecordValue(cat?.name, preferredLang);
+          if (cName) categories.push(cName);
         }
       }
 
-      // Resolve tags
-      const tags: string[] = [];
-      if (Array.isArray(p.categories)) {
-        for (const cat of p.categories) {
-          const cName = resolveLocalizedText(cat.name);
-          if (cName) tags.push(cName);
+      const localeCodes = new Set<string>([
+        ...Object.keys(nameMap),
+        ...Object.keys(descMap),
+        ...Object.keys(shortDescMap),
+      ]);
+      for (const cmap of categoryMaps) {
+        for (const code of Object.keys(cmap)) localeCodes.add(code);
+      }
+
+      const translations: ProductTranslations = {};
+      for (const code of localeCodes) {
+        const entry: ProductTranslations[string] = {};
+        if (nameMap[code]) entry.name = nameMap[code];
+        const localizedDesc = descMap[code] ?? shortDescMap[code];
+        if (localizedDesc) entry.description = localizedDesc;
+        const localizedCats = categoryMaps.map((cm) => cm[code]).filter(Boolean);
+        if (localizedCats.length > 0) entry.categories = localizedCats;
+        if (entry.name || entry.description || entry.categories) {
+          translations[code] = entry;
+        }
+      }
+
+      // Resolve top-level fields in workspace preferred language (default 'en')
+      const name = pickLocalizedRecordValue(p.name, preferredLang) ?? 'Unnamed Product';
+      const description =
+        pickLocalizedRecordValue(p.description, preferredLang, cleanHtmlDescription) ??
+        pickLocalizedRecordValue(p.short_description, preferredLang, cleanHtmlDescription);
+
+      // Resolve price, sale price, SKU, stock
+      const price = typeof p.price === 'number' ? p.price : parseFloat(String(p.price || '0')) || 0;
+      const salePrice = parseOptionalPrice(p.sale_price);
+      const sku = typeof p.sku === 'string' && p.sku.trim() ? p.sku.trim() : null;
+      const quantity = resolveZidQuantity(p);
+
+      // Resolve full image gallery (Zid nests URLs under images[i].image.full_size, etc.)
+      const images = extractZidImageUrls(p.images, p.image);
+      const imageUrl = images[0] ?? null;
+
+      // Resolve variants with localized names & optional SKU/price/stock/image
+      const variants: NormalizedProductVariant[] = [];
+      if (Array.isArray(p.variants)) {
+        for (const v of p.variants) {
+          const vTranslations = extractLocalizedRecordMap(v.name);
+          const vName =
+            pickLocalizedRecordValue(v.name, preferredLang) ??
+            (v.id !== undefined && v.id !== null ? String(v.id) : null);
+          if (!vName) continue;
+
+          const vPrice = parseOptionalPrice(v.price);
+          const vSalePrice = parseOptionalPrice(v.sale_price);
+          const vSku = typeof v.sku === 'string' && v.sku.trim() ? v.sku.trim() : undefined;
+          const vQty =
+            v.is_infinite === true
+              ? 'Infinite'
+              : v.quantity !== undefined && v.quantity !== null && String(v.quantity).trim() !== ''
+                ? String(v.quantity).trim()
+                : undefined;
+          const vImages = extractZidImageUrls(v.images, v.image);
+          const vImageUrl = vImages[0] ?? undefined;
+
+          const variant: NormalizedProductVariant = {
+            label: vName,
+            priceModifier: vPrice !== null ? vPrice - price : 0,
+            ...(vSku ? { sku: vSku } : {}),
+            ...(vPrice !== null ? { price: vPrice } : {}),
+            ...(vSalePrice !== null ? { sale_price: vSalePrice } : {}),
+            ...(vQty ? { quantity: vQty } : {}),
+            ...(vImageUrl ? { image_url: vImageUrl } : {}),
+            ...(Object.keys(vTranslations).length > 0 ? { translations: vTranslations } : {}),
+          };
+          variants.push(variant);
         }
       }
 
       return {
         externalId: String(p.id || p.slug || Math.random()),
+        sku,
         name,
         description,
         price,
-        currency: p.currency || 'SAR',
+        salePrice,
+        currency: typeof p.currency === 'string' && p.currency.trim() ? p.currency.trim() : 'SAR',
+        quantity,
         imageUrl,
+        images,
+        categories,
         variants,
-        tags,
+        tags: categories,
         isActive: p.is_draft !== true && p.is_active !== false && p.is_published !== false,
+        ...(Object.keys(translations).length > 0 ? { translations } : {}),
       };
     });
   },
@@ -195,24 +290,27 @@ export const zidAdapter: UniversalStoreAdapter = {
   parseOrderWebhook(headers: Headers, body: unknown): NormalizedOrderPayload | null {
     if (!body || typeof body !== 'object') return null;
 
-    const payload = body as Record<string, any>;
-    const order = payload.order || payload.data || payload;
+    const payload = body as Record<string, Record<string, unknown> | unknown>;
+    const order = (payload.order || payload.data || payload) as Record<string, unknown>;
 
     const externalOrderId = String(order.id || order.code || order.order_id || '');
     if (!externalOrderId) return null;
 
     // Mobile phone from Zid order customer
+    const customer = order.customer as Record<string, unknown> | undefined;
+    const shippingAddress = order.shipping_address as Record<string, unknown> | undefined;
     const mobile =
-      order.customer?.mobile ||
-      order.customer?.phone ||
-      order.shipping_address?.phone ||
+      customer?.mobile ||
+      customer?.phone ||
+      shippingAddress?.phone ||
       order.mobile ||
       '';
 
     if (!mobile) return null;
 
     // Status mapping
-    const statusCode = String(order.order_status?.code || order.status || '').toLowerCase();
+    const orderStatus = order.order_status as Record<string, unknown> | undefined;
+    const statusCode = String(orderStatus?.code || order.status || '').toLowerCase();
     let status: 'paid' | 'pending' | 'cancelled' = 'pending';
     if (['paid', 'completed', 'delivered', 'processing', 'ready_for_shipping', 'shipped'].includes(statusCode)) {
       status = 'paid';
@@ -229,7 +327,7 @@ export const zidAdapter: UniversalStoreAdapter = {
       customerPhone: String(mobile),
       status,
       totalAmount,
-      currency: order.currency || 'SAR',
+      currency: typeof order.currency === 'string' && order.currency.trim() ? order.currency.trim() : 'SAR',
     };
   },
 };

@@ -6,6 +6,7 @@ import {
   parseCatalogFile,
   type ParsedCsvProduct,
 } from '@/lib/catalog/csv';
+import { isMissingColumnError, normalizeLanguageCode } from '@/lib/catalog/i18n';
 
 function bad(message: string) {
   return NextResponse.json({ error: message }, { status: 400 });
@@ -28,6 +29,29 @@ export async function POST(request: Request) {
     const rl = checkRateLimit(userId, RATE_LIMITS.adminAction);
     if (!rl.success) return rateLimitResponse(rl);
 
+    // Fetch default currency & preferred language for account
+    let accountCurrency = 'SAR';
+    let preferredLanguage = 'en';
+    const { data: acct, error: acctErr } = await supabase
+      .from('accounts')
+      .select('default_currency, default_language')
+      .eq('id', accountId)
+      .maybeSingle();
+
+    if (isMissingColumnError(acctErr, 'default_language')) {
+      const { data: fallbackAcct } = await supabase
+        .from('accounts')
+        .select('default_currency')
+        .eq('id', accountId)
+        .maybeSingle();
+      accountCurrency = fallbackAcct?.default_currency || 'SAR';
+    } else if (acct) {
+      accountCurrency = (acct as { default_currency?: string | null }).default_currency || 'SAR';
+      preferredLanguage = normalizeLanguageCode(
+        (acct as { default_language?: string | null }).default_language,
+      );
+    }
+
     let parsedProducts: ParsedCsvProduct[] = [];
     const contentType = request.headers.get('content-type') || '';
 
@@ -40,7 +64,7 @@ export async function POST(request: Request) {
       const upload = file as File;
       const bytes = new Uint8Array(await upload.arrayBuffer());
       try {
-        parsedProducts = parseCatalogFile(bytes, upload.name);
+        parsedProducts = parseCatalogFile(bytes, upload.name, { preferredLanguage });
       } catch (parseErr) {
         console.error('[catalog/import] parse error:', parseErr);
         return bad(
@@ -57,7 +81,7 @@ export async function POST(request: Request) {
       if (typeof body.csv_text !== 'string' || !body.csv_text.trim()) {
         return bad("'csv_text' parameter is required");
       }
-      parsedProducts = parseCatalogCsv(body.csv_text);
+      parsedProducts = parseCatalogCsv(body.csv_text, { preferredLanguage });
     }
 
     if (parsedProducts.length === 0) {
@@ -79,14 +103,6 @@ export async function POST(request: Request) {
       }
       deduped.push(product);
     }
-
-    // Fetch default currency for account
-    const { data: acct } = await supabase
-      .from('accounts')
-      .select('default_currency')
-      .eq('id', accountId)
-      .maybeSingle();
-    const accountCurrency = acct?.default_currency || 'SAR';
 
     // Load existing SKU -> id mapping for smart upsert.
     const { data: existingRows } = await supabase
@@ -129,6 +145,7 @@ export async function POST(request: Request) {
         tags: p.tags || [],
         is_active: p.is_active !== false,
         sort_order: idx,
+        translations: p.translations ?? {},
       };
 
       const skuKey = p.sku?.trim().toLowerCase();
@@ -148,12 +165,32 @@ export async function POST(request: Request) {
     let createdCount = 0;
     let updatedCount = 0;
 
+    let includeTranslations = true;
+    const stripTranslations = (row: Record<string, unknown>) => {
+      const copy = { ...row };
+      delete copy.translations;
+      return copy;
+    };
+
     for (let i = 0; i < toInsert.length; i += INSERT_CHUNK_SIZE) {
-      const chunk = toInsert.slice(i, i + INSERT_CHUNK_SIZE);
-      const { data: inserted, error } = await supabase
+      const rawChunk = toInsert.slice(i, i + INSERT_CHUNK_SIZE);
+      let chunk = includeTranslations ? rawChunk : rawChunk.map(stripTranslations);
+      let { data: inserted, error } = await supabase
         .from('catalog_products')
         .insert(chunk)
         .select('id, sku, name, price, sale_price, quantity, variants, has_variants, is_active');
+
+      if (includeTranslations && isMissingColumnError(error, 'translations')) {
+        console.warn('[catalog/import] migration 055 not applied yet; inserting without translations');
+        includeTranslations = false;
+        chunk = rawChunk.map(stripTranslations);
+        const retry = await supabase
+          .from('catalog_products')
+          .insert(chunk)
+          .select('id, sku, name, price, sale_price, quantity, variants, has_variants, is_active');
+        inserted = retry.data;
+        error = retry.error;
+      }
 
       if (error) {
         console.error('[catalog/import] insert error:', error);
@@ -169,13 +206,29 @@ export async function POST(request: Request) {
     }
 
     for (const item of toUpdate) {
-      const { data: updated, error } = await supabase
+      let payload = includeTranslations ? item.payload : stripTranslations(item.payload);
+      let { data: updated, error } = await supabase
         .from('catalog_products')
-        .update(item.payload)
+        .update(payload)
         .eq('id', item.id)
         .eq('account_id', accountId)
         .select('id, sku, name, price, sale_price, quantity, variants, has_variants, is_active')
         .maybeSingle();
+
+      if (includeTranslations && isMissingColumnError(error, 'translations')) {
+        console.warn('[catalog/import] migration 055 not applied yet; updating without translations');
+        includeTranslations = false;
+        payload = stripTranslations(item.payload);
+        const retry = await supabase
+          .from('catalog_products')
+          .update(payload)
+          .eq('id', item.id)
+          .eq('account_id', accountId)
+          .select('id, sku, name, price, sale_price, quantity, variants, has_variants, is_active')
+          .maybeSingle();
+        updated = retry.data;
+        error = retry.error;
+      }
 
       if (error) {
         console.error('[catalog/import] update error:', error);

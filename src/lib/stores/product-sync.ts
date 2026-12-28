@@ -7,6 +7,7 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { decrypt } from '@/lib/whatsapp/encryption';
+import { isMissingColumnError, normalizeLanguageCode } from '@/lib/catalog/i18n';
 import type { NormalizedProduct } from './adapters/types';
 import { getStoreAdapter } from './adapters/registry';
 
@@ -18,19 +19,34 @@ export interface SyncResult {
   error?: string;
 }
 
-function buildProductPayload(p: NormalizedProduct, updatedAt: string) {
+function buildProductPayload(
+  p: NormalizedProduct,
+  updatedAt: string,
+  includeTranslations = true,
+) {
+  const images =
+    Array.isArray(p.images) && p.images.length > 0
+      ? p.images
+      : p.imageUrl
+        ? [p.imageUrl]
+        : [];
   return {
     name: p.name,
     description: p.description,
     price: p.price,
     currency: p.currency,
     image_url: p.imageUrl,
-    images: p.imageUrl ? [p.imageUrl] : [],
+    images,
     has_variants: Array.isArray(p.variants) && p.variants.length > 0,
     variants: p.variants ?? [],
     tags: p.tags ?? [],
     is_active: p.isActive,
     updated_at: updatedAt,
+    ...(p.sku !== undefined ? { sku: p.sku } : {}),
+    ...(p.salePrice !== undefined ? { sale_price: p.salePrice } : {}),
+    ...(p.quantity !== undefined ? { quantity: p.quantity } : {}),
+    ...(p.categories !== undefined ? { categories: p.categories } : {}),
+    ...(includeTranslations ? { translations: p.translations ?? {} } : {}),
   };
 }
 
@@ -53,8 +69,10 @@ async function syncProductsRowByRow(
   accountId: string,
   storeConnectionId: string,
   products: NormalizedProduct[],
-  updatedAt: string
+  updatedAt: string,
+  initialIncludeTranslations = true
 ): Promise<{ count: number; failedCount: number; lastWriteError: string | null }> {
+  let includeTranslations = initialIncludeTranslations;
   const { data: existingRows, error: existingErr } = await db
     .from('catalog_products')
     .select('id, external_product_id')
@@ -77,18 +95,20 @@ async function syncProductsRowByRow(
   let lastWriteError: string | null = null;
 
   for (const p of products) {
-    const payload = buildProductPayload(p, updatedAt);
     const existingId = existingByExternalId.get(p.externalId);
     let writeErr: { code?: string; message: string } | null = null;
 
-    if (existingId) {
-      const { error } = await db
-        .from('catalog_products')
-        .update(payload)
-        .eq('id', existingId)
-        .eq('account_id', accountId);
-      writeErr = error;
-    } else {
+    const attemptWrite = async (withTranslations: boolean) => {
+      const payload = buildProductPayload(p, updatedAt, withTranslations);
+      if (existingId) {
+        const { error } = await db
+          .from('catalog_products')
+          .update(payload)
+          .eq('id', existingId)
+          .eq('account_id', accountId);
+        return error;
+      }
+
       const { data: inserted, error } = await db
         .from('catalog_products')
         .insert({
@@ -108,13 +128,21 @@ async function syncProductsRowByRow(
           .eq('account_id', accountId)
           .eq('store_connection_id', storeConnectionId)
           .eq('external_product_id', p.externalId);
-        writeErr = retryErr;
-      } else {
-        writeErr = error;
-        if (!error && inserted?.id) {
-          existingByExternalId.set(p.externalId, String(inserted.id));
-        }
+        return retryErr;
       }
+      if (!error && inserted?.id) {
+        existingByExternalId.set(p.externalId, String(inserted.id));
+      }
+      return error;
+    };
+
+    writeErr = await attemptWrite(includeTranslations);
+    if (includeTranslations && isMissingColumnError(writeErr, 'translations')) {
+      console.warn(
+        '[product-sync] migration 055 not applied yet (missing translations column); retrying without translations'
+      );
+      includeTranslations = false;
+      writeErr = await attemptWrite(false);
     }
 
     if (!writeErr) {
@@ -171,31 +199,63 @@ export async function syncStoreCatalog(
       }
     }
 
-    // 4. Fetch & deduplicate normalized products
-    const products = await adapter.fetchProducts(rawCredentials);
+    // 4. Resolve workspace preferred language (default 'en') and fetch products
+    let preferredLanguage = 'en';
+    try {
+      const { data: acct } = await db
+        .from('accounts')
+        .select('default_language')
+        .eq('id', accountId)
+        .maybeSingle();
+      preferredLanguage = normalizeLanguageCode(
+        (acct as { default_language?: string | null } | null)?.default_language
+      );
+    } catch {
+      preferredLanguage = 'en';
+    }
+
+    const products = await adapter.fetchProducts(rawCredentials, { preferredLanguage });
     const dedupedProducts = dedupeProductsByExternalId(products);
     const updatedAt = new Date().toISOString();
 
     // 5. Upsert in chunks (uses migration 051 full UNIQUE constraint).
-    // Automatically falls back to row-by-row sync if Postgres returns 42P10.
+    // Automatically falls back to row-by-row sync if Postgres returns 42P10,
+    // and strips `translations` if migration 055 hasn't been applied yet.
     let count = 0;
     let failedCount = 0;
     let lastWriteError: string | null = null;
+    let includeTranslations = true;
 
-    const upsertRows = dedupedProducts.map((p) => ({
-      account_id: accountId,
-      store_connection_id: storeConnectionId,
-      external_product_id: p.externalId,
-      ...buildProductPayload(p, updatedAt),
-    }));
+    const buildChunk = (slice: NormalizedProduct[], withTranslations: boolean) =>
+      slice.map((p) => ({
+        account_id: accountId,
+        store_connection_id: storeConnectionId,
+        external_product_id: p.externalId,
+        ...buildProductPayload(p, updatedAt, withTranslations),
+      }));
 
-    for (let i = 0; i < upsertRows.length; i += UPSERT_CHUNK_SIZE) {
-      const chunk = upsertRows.slice(i, i + UPSERT_CHUNK_SIZE);
-      const { error: upsertErr } = await db
+    for (let i = 0; i < dedupedProducts.length; i += UPSERT_CHUNK_SIZE) {
+      const slice = dedupedProducts.slice(i, i + UPSERT_CHUNK_SIZE);
+      let chunk = buildChunk(slice, includeTranslations);
+      let { error: upsertErr } = await db
         .from('catalog_products')
         .upsert(chunk, {
           onConflict: 'store_connection_id,external_product_id',
         });
+
+      if (includeTranslations && isMissingColumnError(upsertErr, 'translations')) {
+        console.warn(
+          '[product-sync] migration 055 not applied yet (missing translations column); retrying without translations'
+        );
+        includeTranslations = false;
+        chunk = buildChunk(slice, false);
+        const retryRes = await db
+          .from('catalog_products')
+          .upsert(chunk, {
+            onConflict: 'store_connection_id,external_product_id',
+          });
+        upsertErr = retryRes.error;
+      }
 
       if (!upsertErr) {
         count += chunk.length;
@@ -211,7 +271,8 @@ export async function syncStoreCatalog(
           accountId,
           storeConnectionId,
           dedupedProducts,
-          updatedAt
+          updatedAt,
+          includeTranslations
         );
         count = fallback.count;
         failedCount = fallback.failedCount;

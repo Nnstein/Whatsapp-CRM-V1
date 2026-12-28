@@ -5,16 +5,36 @@
  * implements this single interface.
  */
 
+import type { ProductTranslations, VariantTranslations } from '@/lib/catalog/i18n';
+
+export interface NormalizedProductVariant {
+  label: string;
+  sku?: string;
+  price?: number;
+  sale_price?: number | null;
+  quantity?: string;
+  image_url?: string | null;
+  priceModifier?: number;
+  option_name?: string;
+  translations?: VariantTranslations;
+}
+
 export interface NormalizedProduct {
   externalId: string;
+  sku?: string | null;
   name: string;
   description: string | null;
   price: number;
+  salePrice?: number | null;
   currency: string;
+  quantity?: string;
   imageUrl: string | null;
-  variants: Array<{ label: string; priceModifier?: number }>;
+  images?: string[];
+  categories?: string[];
+  variants: NormalizedProductVariant[];
   tags: string[];
   isActive: boolean;
+  translations?: ProductTranslations;
 }
 
 export interface NormalizedOrderItem {
@@ -38,7 +58,10 @@ export interface UniversalStoreAdapter {
   label: string;
 
   /** Fetch normalized product list from store API (if supported by platform) */
-  fetchProducts?(credentials: Record<string, unknown>): Promise<NormalizedProduct[]>;
+  fetchProducts?(
+    credentials: Record<string, unknown>,
+    options?: { preferredLanguage?: string }
+  ): Promise<NormalizedProduct[]>;
 
   /** Generate store pre-filled checkout link for a cart (if supported by platform) */
   generateCheckoutUrl?(

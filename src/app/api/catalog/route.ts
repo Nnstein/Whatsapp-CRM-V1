@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getCurrentAccount, requireRole, toErrorResponse } from '@/lib/auth/account';
+import { isMissingColumnError } from '@/lib/catalog/i18n';
 import { checkRateLimit, rateLimitResponse, RATE_LIMITS } from '@/lib/rate-limit';
 
 function bad(msg: string) {
@@ -83,29 +84,48 @@ export async function POST(request: Request) {
         ? [body.image_url.trim()]
         : [];
 
-    const { data: product, error } = await supabase
+    const translations =
+      body.translations && typeof body.translations === 'object' && !Array.isArray(body.translations)
+        ? body.translations
+        : undefined;
+
+    const insertPayload: Record<string, unknown> = {
+      account_id: accountId,
+      created_by: userId,
+      sku,
+      name,
+      description: typeof body.description === 'string' ? body.description.trim() || null : null,
+      price,
+      sale_price: salePrice,
+      currency,
+      quantity,
+      image_url: typeof body.image_url === 'string' ? body.image_url.trim() || null : images[0] ?? null,
+      images,
+      has_variants: variants.length > 0,
+      variants,
+      tags: Array.isArray(body.tags) ? body.tags.filter((t): t is string => typeof t === 'string') : [],
+      categories: Array.isArray(body.categories) ? body.categories.filter((c): c is string => typeof c === 'string') : [],
+      is_active: body.is_active !== false,
+      sort_order: typeof body.sort_order === 'number' ? Math.round(body.sort_order) : 0,
+      ...(translations !== undefined ? { translations } : {}),
+    };
+
+    let { data: product, error } = await supabase
       .from('catalog_products')
-      .insert({
-        account_id: accountId,
-        created_by: userId,
-        sku,
-        name,
-        description: typeof body.description === 'string' ? body.description.trim() || null : null,
-        price,
-        sale_price: salePrice,
-        currency,
-        quantity,
-        image_url: typeof body.image_url === 'string' ? body.image_url.trim() || null : images[0] ?? null,
-        images,
-        has_variants: variants.length > 0,
-        variants,
-        tags: Array.isArray(body.tags) ? body.tags.filter((t): t is string => typeof t === 'string') : [],
-        categories: Array.isArray(body.categories) ? body.categories.filter((c): c is string => typeof c === 'string') : [],
-        is_active: body.is_active !== false,
-        sort_order: typeof body.sort_order === 'number' ? Math.round(body.sort_order) : 0,
-      })
+      .insert(insertPayload)
       .select('*')
       .single();
+
+    if (translations !== undefined && isMissingColumnError(error, 'translations')) {
+      delete insertPayload.translations;
+      const retry = await supabase
+        .from('catalog_products')
+        .insert(insertPayload)
+        .select('*')
+        .single();
+      product = retry.data;
+      error = retry.error;
+    }
 
     if (error || !product) {
       console.error('[catalog POST] insert error:', error);

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getCurrentAccount, requireRole, toErrorResponse } from '@/lib/auth/account';
+import { isMissingColumnError } from '@/lib/catalog/i18n';
 import { checkRateLimit, rateLimitResponse, RATE_LIMITS } from '@/lib/rate-limit';
 
 function bad(msg: string) {
@@ -77,18 +78,37 @@ export async function PUT(
     if (Array.isArray(body.categories)) {
       updates.categories = body.categories.filter((c): c is string => typeof c === 'string');
     }
+    if (body.translations && typeof body.translations === 'object' && !Array.isArray(body.translations)) {
+      updates.translations = body.translations;
+    }
     if (typeof body.is_active === 'boolean') updates.is_active = body.is_active;
     if (typeof body.sort_order === 'number') updates.sort_order = Math.round(body.sort_order);
 
     if (Object.keys(updates).length === 0) return bad('No updatable fields provided');
 
-    const { data: product, error } = await supabase
+    let { data: product, error } = await supabase
       .from('catalog_products')
       .update(updates)
       .eq('id', id)
       .eq('account_id', accountId)
       .select('*')
       .single();
+
+    if ('translations' in updates && isMissingColumnError(error, 'translations')) {
+      delete updates.translations;
+      if (Object.keys(updates).length === 0) {
+        return NextResponse.json({ error: 'Run migration 055_multilingual_catalog.sql to save translations' }, { status: 400 });
+      }
+      const retry = await supabase
+        .from('catalog_products')
+        .update(updates)
+        .eq('id', id)
+        .eq('account_id', accountId)
+        .select('*')
+        .single();
+      product = retry.data;
+      error = retry.error;
+    }
 
     if (error) {
       console.error('[catalog PUT] update error:', error);

@@ -27,7 +27,9 @@ interface DbError {
 }
 
 interface MockDbOptions {
+  defaultLanguage?: string | null;
   upsertError?: DbError | null;
+  upsertErrors?: Array<DbError | null>;
   existingRows?: Array<{ id: string; external_product_id: string | null }>;
   existingErr?: DbError | null;
   insertResult?: { data: { id: string } | null; error: DbError | null };
@@ -36,12 +38,16 @@ interface MockDbOptions {
 
 function createMockDb(options: MockDbOptions = {}) {
   const {
+    defaultLanguage = 'en',
     upsertError = null,
+    upsertErrors = [],
     existingRows = [],
     existingErr = null,
     insertResult = { data: { id: 'inserted-1' }, error: null },
     updateError = null,
   } = options;
+
+  let upsertCallIndex = 0;
 
   const storeConnectionUpdates: Array<Record<string, unknown>> = [];
   const catalogInserts: Array<Record<string, unknown>> = [];
@@ -53,6 +59,21 @@ function createMockDb(options: MockDbOptions = {}) {
 
   const db = {
     from: (table: string) => {
+      if (table === 'accounts') {
+        return {
+          select: () => {
+            const chain = {
+              eq: () => chain,
+              maybeSingle: async () => ({
+                data: { default_language: defaultLanguage },
+                error: null,
+              }),
+            };
+            return chain;
+          },
+        };
+      }
+
       if (table === 'store_connections') {
         return {
           select: () => {
@@ -89,7 +110,12 @@ function createMockDb(options: MockDbOptions = {}) {
             opts: { onConflict?: string } = {}
           ) => {
             catalogUpsertCalls.push({ rows, options: opts });
-            return { error: upsertError };
+            const err =
+              upsertCallIndex < upsertErrors.length
+                ? upsertErrors[upsertCallIndex]
+                : upsertError;
+            upsertCallIndex++;
+            return { error: err };
           },
           select: () => {
             const filters: Record<string, unknown> = {};
@@ -276,5 +302,53 @@ describe('syncStoreCatalog', () => {
       last_products_sync_error: 'new row violates row-level security policy',
     });
     expect(errorSpy).toHaveBeenCalled();
+  });
+
+  it('passes workspace default_language to adapter and persists translations', async () => {
+    mockFetchProducts.mockResolvedValueOnce([
+      makeProduct({
+        name: 'إضاءة ليكويد جولد',
+        translations: {
+          en: { name: 'Liquid Gold' },
+          ar: { name: 'إضاءة ليكويد جولد' },
+        },
+      }),
+    ]);
+    const mock = createMockDb({ defaultLanguage: 'ar' });
+
+    const result = await syncStoreCatalog(mock.db, 'acct-1', 'conn-1');
+
+    expect(result).toEqual({ ok: true, syncedCount: 1 });
+    expect(mockFetchProducts).toHaveBeenCalledWith(
+      expect.objectContaining({ authorization_token: 'auth-jwt' }),
+      { preferredLanguage: 'ar' },
+    );
+    expect(mock.catalogUpsertCalls[0].rows[0]).toMatchObject({
+      translations: {
+        en: { name: 'Liquid Gold' },
+        ar: { name: 'إضاءة ليكويد جولد' },
+      },
+    });
+  });
+
+  it('retries without translations when migration 055 has not been applied (42703)', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mockFetchProducts.mockResolvedValueOnce([
+      makeProduct({ translations: { en: { name: 'Mineral Foundation' } } }),
+    ]);
+    const mock = createMockDb({
+      upsertErrors: [
+        { code: '42703', message: 'column "translations" of relation "catalog_products" does not exist' },
+        null,
+      ],
+    });
+
+    const result = await syncStoreCatalog(mock.db, 'acct-1', 'conn-1');
+
+    expect(result).toEqual({ ok: true, syncedCount: 1 });
+    expect(mock.catalogUpsertCalls).toHaveLength(2);
+    expect(mock.catalogUpsertCalls[0].rows[0]).toHaveProperty('translations');
+    expect(mock.catalogUpsertCalls[1].rows[0]).not.toHaveProperty('translations');
+    expect(warnSpy).toHaveBeenCalled();
   });
 });
