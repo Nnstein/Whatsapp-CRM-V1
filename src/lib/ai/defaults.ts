@@ -99,11 +99,11 @@ export function resolveEmbeddingsBaseUrl(config: Partial<AiConfig>): string {
 export const HANDOFF_SENTINEL = '[[HANDOFF]]'
 
 /** Cap on generated reply length — keeps WhatsApp replies short and
- *  bounds token spend on the caller's own key. */
-export const MAX_OUTPUT_TOKENS = 1024
+ *  bounds token spend & latency on the caller's own key. */
+export const MAX_OUTPUT_TOKENS = 600
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
-const DEFAULT_CONTEXT_MESSAGE_LIMIT = 20
+const DEFAULT_CONTEXT_MESSAGE_LIMIT = 12
 
 /** Per-call provider timeout. Override with `AI_REQUEST_TIMEOUT_MS`. */
 export function aiRequestTimeoutMs(): number {
@@ -116,6 +116,16 @@ export function aiRequestTimeoutMs(): number {
 export function aiContextMessageLimit(): number {
   const raw = Number(process.env.AI_CONTEXT_MESSAGE_LIMIT)
   return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_CONTEXT_MESSAGE_LIMIT
+}
+
+function summarizeCatalogDescription(raw: string | null | undefined): string {
+  if (!raw) return ''
+  const plain = raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!plain) return ''
+  return plain.length > 120 ? `${plain.slice(0, 117).trimEnd()}…` : plain
 }
 
 /**
@@ -170,7 +180,8 @@ export function buildSystemPrompt(args: {
         const vars = Array.isArray(p.variants) && p.variants.length > 0
           ? ` [variants: ${p.variants.map((v: any) => v.label).filter(Boolean).join(', ')}]`
           : ''
-        return `[${i + 1}] ${p.name} — ${curr} ${p.price}${vars}${p.description ? `: ${p.description}` : ''}`
+        const desc = summarizeCatalogDescription(p.description)
+        return `[${i + 1}] ${p.name} — ${curr} ${p.price}${vars}${desc ? `: ${desc}` : ''}`
       })
       .join('\n')
     parts.push(

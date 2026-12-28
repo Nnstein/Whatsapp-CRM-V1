@@ -4,6 +4,7 @@ import { decrypt, encrypt, isLegacyFormat } from '@/lib/whatsapp/encryption'
 import { normalizePhone } from '@/lib/whatsapp/phone-utils'
 import { findExistingContact, isUniqueViolation } from '@/lib/contacts/dedupe'
 import { verifyMetaWebhookSignature } from '@/lib/whatsapp/webhook-signature'
+import { sendTypingIndicator } from '@/lib/whatsapp/meta-api'
 import { runAutomationsForTrigger, runAutomationById } from '@/lib/automations/engine'
 import { dispatchInboundToFlows, startFlowForContact } from '@/lib/flows/engine'
 import { dispatchInboundToAiReply } from '@/lib/ai/auto-reply'
@@ -684,30 +685,31 @@ async function processMessage(
   whatsappConfigId: string,
   phoneNumberId: string
 ) {
+  const t0 = Date.now()
   const claimed = await claimInboundMessage(supabaseAdmin(), accountId, message.id)
   if (!claimed) return
 
   const senderPhone = normalizePhone(message.from)
   const contactName = contact.profile.name
 
-  // Keep known agents' 24h windows fresh even when they have no open session
-  // (so staff can test flows/AI as normal customers from their own phone).
-  await refreshAgentWindowIfKnownAgent(supabaseAdmin(), {
-    accountId,
-    whatsappConfigId,
-    senderPhone,
-    timestampSec: message.timestamp,
-  })
-
-  // Intercept active/awaiting_start agent replies BEFORE findOrCreateContact so
-  // agent messages never create a contact or trigger flows/AI.
-  const agentRelay = await tryHandleAgentInboundMessage(supabaseAdmin(), {
-    accountId,
-    whatsappConfigId,
-    phoneNumberId,
-    accessToken,
-    message,
-  })
+  // Batch A: keep known agents' 24h windows fresh AND intercept active/awaiting_start
+  // agent replies in parallel BEFORE findOrCreateContact so agent messages never
+  // create a contact or trigger flows/AI.
+  const [, agentRelay] = await Promise.all([
+    refreshAgentWindowIfKnownAgent(supabaseAdmin(), {
+      accountId,
+      whatsappConfigId,
+      senderPhone,
+      timestampSec: message.timestamp,
+    }),
+    tryHandleAgentInboundMessage(supabaseAdmin(), {
+      accountId,
+      whatsappConfigId,
+      phoneNumberId,
+      accessToken,
+      message,
+    }),
+  ])
   if (agentRelay.handled) {
     await updateInboundRoutingDecision(accountId, message.id, 'agent_relay')
     return
@@ -785,29 +787,39 @@ async function processMessage(
     contentText = formatMetaOrderPreview(orderData)
   }
 
-  // Auto-detect contact language (Gulf Arabic, Hindi, English) and enrich contact record
-  if (message.type !== 'order' && contentText && contactRecord?.id) {
-    const detectedLang = detectLanguageFromText(contentText)
-    await supabaseAdmin()
-      .from('contacts')
-      .update({ language: detectedLang, updated_at: new Date().toISOString() })
-      .eq('id', contactRecord.id)
-  }
+  // Batch B: update contact language (only if changed), resolve swipe-reply
+  // context, and count prior customer messages in parallel.
+  const detectedLang =
+    message.type !== 'order' && contentText && contactRecord?.id
+      ? detectLanguageFromText(contentText)
+      : null
+  const shouldUpdateLang = Boolean(
+    detectedLang && contactRecord?.id && detectedLang !== contactRecord.language,
+  )
 
-  // Resolve swipe-reply context if present. A missing parent is fine —
-  // we just store NULL and the UI renders the message without a quote.
-  let replyToInternalId: string | null = null
-  if (message.context?.id) {
-    replyToInternalId = await lookupInternalIdByMetaId(
-      message.context.id,
-      conversation.id
+  const [, replyToInternalIdRaw, priorCountRes] = await Promise.all([
+    shouldUpdateLang && detectedLang
+      ? supabaseAdmin()
+          .from('contacts')
+          .update({ language: detectedLang, updated_at: new Date().toISOString() })
+          .eq('id', contactRecord.id)
+      : Promise.resolve({ error: null }),
+    message.context?.id
+      ? lookupInternalIdByMetaId(message.context.id, conversation.id)
+      : Promise.resolve(null),
+    supabaseAdmin()
+      .from('messages')
+      .select('id', { count: 'exact', head: true })
+      .eq('conversation_id', conversation.id)
+      .eq('sender_type', 'customer'),
+  ])
+
+  const replyToInternalId: string | null = replyToInternalIdRaw
+  if (message.context?.id && !replyToInternalId) {
+    console.warn(
+      '[webhook] reply context parent not found:',
+      message.context.id
     )
-    if (!replyToInternalId) {
-      console.warn(
-        '[webhook] reply context parent not found:',
-        message.context.id
-      )
-    }
   }
 
   // Insert message — field names MUST match the messages table schema
@@ -836,16 +848,9 @@ async function processMessage(
         ? 'interactive' // quick-reply button clicks are interactive replies
         : 'text'        // reaction, unknown → text fallback
 
-  // Determine whether this is the contact's very first inbound message
-  // BEFORE we insert, so the count is accurate. Covers the case where
-  // the contact row already exists (manual add / CSV import) but they've
-  // never messaged us before — which new_contact_created wouldn't catch.
-  const { count: priorCustomerMsgCount } = await supabaseAdmin()
-    .from('messages')
-    .select('id', { count: 'exact', head: true })
-    .eq('conversation_id', conversation.id)
-    .eq('sender_type', 'customer')
-  const isFirstInboundMessage = (priorCustomerMsgCount ?? 0) === 0
+  // Count was fetched BEFORE inserting this message so first-inbound detection
+  // covers contacts that already existed (manual add / CSV import).
+  const isFirstInboundMessage = (priorCountRes.count ?? 0) === 0
 
   const insertedCreatedAt = new Date(parseInt(message.timestamp) * 1000).toISOString()
   const { data: insertedMsg, error: msgError } = await supabaseAdmin()
@@ -874,38 +879,39 @@ async function processMessage(
     return
   }
 
-  // Update conversation — including the 24h window expiry
+  // Update conversation (including 24h window expiry) in parallel with
+  // customer relay interception (Batch C).
   const windowExpiresAt = new Date(parseInt(message.timestamp) * 1000)
   windowExpiresAt.setHours(windowExpiresAt.getHours() + 24)
 
-  const { error: convError } = await supabaseAdmin()
-    .from('conversations')
-    .update({
-      last_message_text: contentText || `[${message.type}]`,
-      last_message_at: new Date().toISOString(),
-      unread_count: (conversation.unread_count || 0) + 1,
-      updated_at: new Date().toISOString(),
-      window_expires_at: windowExpiresAt.toISOString(),
-    })
-    .eq('id', conversation.id)
+  const [{ error: convError }, customerRelay] = await Promise.all([
+    supabaseAdmin()
+      .from('conversations')
+      .update({
+        last_message_text: contentText || `[${message.type}]`,
+        last_message_at: new Date().toISOString(),
+        unread_count: (conversation.unread_count || 0) + 1,
+        updated_at: new Date().toISOString(),
+        window_expires_at: windowExpiresAt.toISOString(),
+      })
+      .eq('id', conversation.id),
+    tryHandleCustomerRelayMessage(supabaseAdmin(), {
+      accountId,
+      whatsappConfigId,
+      phoneNumberId,
+      accessToken,
+      conversationId: conversation.id,
+      messageRowId: (insertedMsg?.id as string | undefined) ?? '',
+      messageCreatedAt:
+        (insertedMsg?.created_at as string | undefined) ?? insertedCreatedAt,
+      message,
+    }),
+  ])
 
   if (convError) {
     console.error('Error updating conversation:', convError)
   }
 
-  // Intercept customer messages belonging to an open relay session BEFORE
-  // flows, broadcast replies, keyword automations, cart/handoff intents, or AI.
-  const customerRelay = await tryHandleCustomerRelayMessage(supabaseAdmin(), {
-    accountId,
-    whatsappConfigId,
-    phoneNumberId,
-    accessToken,
-    conversationId: conversation.id,
-    messageRowId: (insertedMsg?.id as string | undefined) ?? '',
-    messageCreatedAt:
-      (insertedMsg?.created_at as string | undefined) ?? insertedCreatedAt,
-    message,
-  })
   if (customerRelay.handled) {
     await updateInboundRoutingDecision(accountId, message.id, 'customer_relay')
     await dispatchWebhookEvent(supabaseAdmin(), accountId, 'message.received', {
@@ -916,6 +922,19 @@ async function processMessage(
       text: contentText,
     })
     return
+  }
+
+  const tSetup = Date.now()
+  const humanOwned = getEffectiveHandler(conversation) === 'human'
+
+  // Fire-and-forget WhatsApp read receipt + native typing indicator on bot/AI threads
+  // so customers see immediate feedback while routing and LLM generation run.
+  if (!humanOwned) {
+    void sendTypingIndicator({
+      phoneNumberId,
+      accessToken,
+      messageId: message.id,
+    })
   }
 
   const inboundText = message.type === 'order' ? '' : (contentText ?? message.text?.body ?? '')
@@ -932,30 +951,32 @@ async function processMessage(
         meta_message_id: message.id,
       }
 
-  // Only an existing run is continued here. New flow starts wait until
-  // human ownership and mapped broadcast replies have had their priority.
-  const activeFlowResult = await dispatchInboundToFlows({
-    accountId,
-    userId: configOwnerUserId,
-    contactId: contactRecord.id,
-    conversationId: conversation.id,
-    message: flowMessage,
-    isFirstInboundMessage,
-  }, { startNew: false })
-
-  let broadcastReply: BroadcastReplyRecipient | null = null
-  try {
-    broadcastReply = await resolveBroadcastReply({
+  // Batch D: only continue an existing flow run here AND resolve broadcast
+  // reply attribution in parallel. New flow starts wait until human ownership
+  // and mapped broadcast replies have had their priority.
+  const [activeFlowResult, broadcastReply] = await Promise.all([
+    dispatchInboundToFlows(
+      {
+        accountId,
+        userId: configOwnerUserId,
+        contactId: contactRecord.id,
+        conversationId: conversation.id,
+        message: flowMessage,
+        isFirstInboundMessage,
+      },
+      { startNew: false },
+    ),
+    resolveBroadcastReply({
       db: supabaseAdmin(),
       accountId,
       contactId: contactRecord.id,
       contextMessageId: message.context?.id,
-    })
-  } catch (error) {
-    console.error('[webhook] broadcast reply attribution failed:', error)
-  }
+    }).catch((error) => {
+      console.error('[webhook] broadcast reply attribution failed:', error)
+      return null as BroadcastReplyRecipient | null
+    }),
+  ])
 
-  const humanOwned = getEffectiveHandler(conversation) === 'human'
   const broadcastRoute = broadcastReply?.broadcasts.default_reply_route ?? null
   let primaryRoute = selectInboundRoute({
     hasActiveFlow: activeFlowResult.route === 'active_flow',
@@ -1011,7 +1032,7 @@ async function processMessage(
       conversationId: conversation.id,
       message: flowMessage,
       isFirstInboundMessage,
-    })
+    }, { skipActiveRunCheck: true })
     if (triggeredFlowResult.consumed && triggeredFlowResult.route) {
       primaryRoute = triggeredFlowResult.route
     }
@@ -1035,23 +1056,27 @@ async function processMessage(
     if (matched > 0) primaryRoute = 'first_inbound_message'
   }
 
+  // Batch E: check message-level and keyword automations in parallel.
   if (primaryRoute === 'general_fallback') {
     const context = { message_text: inboundText, conversation_id: conversation.id }
-    const messageMatches = await runAutomationsForTrigger({
-      accountId,
-      triggerType: 'new_message_received',
-      contactId: contactRecord.id,
-      context,
-    })
-    const keywordMatches = await runAutomationsForTrigger({
-      accountId,
-      triggerType: 'keyword_match',
-      contactId: contactRecord.id,
-      context,
-    })
+    const [messageMatches, keywordMatches] = await Promise.all([
+      runAutomationsForTrigger({
+        accountId,
+        triggerType: 'new_message_received',
+        contactId: contactRecord.id,
+        context,
+      }),
+      runAutomationsForTrigger({
+        accountId,
+        triggerType: 'keyword_match',
+        contactId: contactRecord.id,
+        context,
+      }),
+    ])
     if (messageMatches + keywordMatches > 0) primaryRoute = 'keyword_automation'
   }
 
+  const tRoute = Date.now()
   let cartHandled = false
   let handoffHandled = false
   if (primaryRoute === 'general_fallback' && !interactiveReplyId && inboundText.trim()) {
@@ -1086,8 +1111,10 @@ async function processMessage(
       conversationId: conversation.id,
       contactId: contactRecord.id,
       configOwnerUserId,
+      inboundText,
     })
   }
+  const tReply = Date.now()
 
   if (broadcastReply) {
     try {
@@ -1105,6 +1132,10 @@ async function processMessage(
     }
   }
   await updateInboundRoutingDecision(accountId, message.id, primaryRoute)
+
+  console.info(
+    `[webhook-timing] msg=${message.id} route=${primaryRoute} total=${Date.now() - t0}ms setup=${tSetup - t0}ms routing=${tRoute - tSetup}ms reply=${tReply - tRoute}ms`,
+  )
 
   // AI contact enrichment. Runs for every inbound text message (including
   // those consumed by a flow) — extracting contact details is independent

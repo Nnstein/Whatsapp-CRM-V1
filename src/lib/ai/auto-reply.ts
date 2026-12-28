@@ -17,6 +17,28 @@ interface DispatchArgs {
   /** The account's WhatsApp config owner, used for the outbound send's
    *  audit columns (mirrors how the flow runner passes it through). */
   configOwnerUserId: string
+  /** Latest inbound customer text — when provided, knowledge retrieval runs
+   *  in parallel with conversation history and catalog loading. */
+  inboundText?: string
+}
+
+async function loadActiveCatalogProducts(
+  db: ReturnType<typeof supabaseAdmin>,
+  accountId: string,
+): Promise<ProductRef[] | null> {
+  try {
+    const { data: prods } = await db
+      .from('catalog_products')
+      .select('id, name, price, currency, description, variants')
+      .eq('account_id', accountId)
+      .eq('is_active', true)
+      .order('sort_order', { ascending: true })
+      .limit(30)
+    return prods ?? null
+  } catch {
+    // Non-fatal catalog context query (and keeps minimal DB mocks happy).
+    return null
+  }
 }
 
 /**
@@ -41,12 +63,29 @@ interface DispatchArgs {
 export async function dispatchInboundToAiReply(
   args: DispatchArgs,
 ): Promise<void> {
-  const { accountId, conversationId, contactId, configOwnerUserId } = args
+  const { accountId, conversationId, contactId, configOwnerUserId, inboundText } = args
+  const tStart = Date.now()
 
   try {
     const db = supabaseAdmin()
 
-    const config = await loadAiConfig(db, accountId)
+    // Parallelize eligibility gate reads (1 round-trip instead of 3).
+    const [config, autoRespondersRes, convRes] = await Promise.all([
+      loadAiConfig(db, accountId),
+      db
+        .from('automations')
+        .select('id')
+        .eq('account_id', accountId)
+        .eq('is_active', true)
+        .in('trigger_type', ['new_message_received', 'keyword_match'])
+        .limit(1),
+      db
+        .from('conversations')
+        .select('assigned_agent_id, ai_autoreply_disabled, handling_mode, ai_reply_count, whatsapp_config_id')
+        .eq('id', conversationId)
+        .maybeSingle(),
+    ])
+
     if (!config || !config.autoReplyEnabled) return
 
     // Deterministic, user-configured responders win over the LLM — the
@@ -57,20 +96,9 @@ export async function dispatchInboundToAiReply(
     // avoid double-texting the customer. (Relationship triggers like
     // `first_inbound_message` don't count — they're not per-message
     // auto-responders.)
-    const { data: autoResponders } = await db
-      .from('automations')
-      .select('id')
-      .eq('account_id', accountId)
-      .eq('is_active', true)
-      .in('trigger_type', ['new_message_received', 'keyword_match'])
-      .limit(1)
-    if (autoResponders && autoResponders.length > 0) return
+    if (autoRespondersRes.data && autoRespondersRes.data.length > 0) return
 
-    const { data: conv, error: convErr } = await db
-      .from('conversations')
-      .select('assigned_agent_id, ai_autoreply_disabled, handling_mode, ai_reply_count, whatsapp_config_id')
-      .eq('id', conversationId)
-      .maybeSingle()
+    const { data: conv, error: convErr } = convRes
     if (convErr || !conv) return
     if (conv.assigned_agent_id) return // a human owns this thread
     // handling_mode (migration 046) is the sticky AI/human gate; the legacy
@@ -82,30 +110,31 @@ export async function dispatchInboundToAiReply(
     // below (this read can race a concurrent inbound).
     if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) return
 
-    const messages = await buildConversationContext(db, conversationId)
-    if (messages.length === 0) return
+    // Load conversation context, catalog, and knowledge in parallel when
+    // `inboundText` is supplied by the webhook.
+    let messages: Awaited<ReturnType<typeof buildConversationContext>>
+    let catalogProducts: ProductRef[] | null
+    let knowledge: string[]
 
-    // Ground the reply in the account's knowledge base (best-effort).
-    const knowledge = await retrieveKnowledge(
-      db,
-      accountId,
-      config,
-      latestUserMessage(messages),
-    )
-
-    // Load active products for catalog awareness and suggestion (best-effort).
-    let catalogProducts: ProductRef[] | null = null
-    try {
-      const { data: prods } = await db
-        .from('catalog_products')
-        .select('id, name, price, currency, description, variants')
-        .eq('account_id', accountId)
-        .eq('is_active', true)
-        .order('sort_order', { ascending: true })
-        .limit(30)
-      catalogProducts = prods ?? null
-    } catch {
-      // Non-fatal catalog context query
+    if (inboundText && inboundText.trim()) {
+      ;[messages, catalogProducts, knowledge] = await Promise.all([
+        buildConversationContext(db, conversationId),
+        loadActiveCatalogProducts(db, accountId),
+        retrieveKnowledge(db, accountId, config, inboundText.trim()),
+      ])
+      if (messages.length === 0) return
+    } else {
+      ;[messages, catalogProducts] = await Promise.all([
+        buildConversationContext(db, conversationId),
+        loadActiveCatalogProducts(db, accountId),
+      ])
+      if (messages.length === 0) return
+      knowledge = await retrieveKnowledge(
+        db,
+        accountId,
+        config,
+        latestUserMessage(messages),
+      )
     }
 
     const systemPrompt = buildSystemPrompt({
@@ -115,11 +144,13 @@ export async function dispatchInboundToAiReply(
       catalogProducts: catalogProducts ?? undefined,
     })
 
+    const tPrep = Date.now()
     const { text, handoff } = await generateReply({
       config,
       systemPrompt,
       messages,
     })
+    const tLlm = Date.now()
 
     if (handoff || !text) {
       // The model can't (or shouldn't) answer — funnel through the unified
@@ -161,11 +192,25 @@ export async function dispatchInboundToAiReply(
     }
     if (claimed !== true) return // lost the per-conversation cap race
 
-    // Check if the AI's reply mentioned any products from the catalog
+    // Deliver the text reply FIRST so the customer never waits on optional
+    // Meta catalog lookups or product card sends.
+    await engineSendText({
+      accountId,
+      userId: configOwnerUserId,
+      conversationId,
+      contactId,
+      text,
+    })
+    const tSend = Date.now()
+
+    console.info(
+      `[ai-reply-timing] conv=${conversationId} provider=${config.provider} model=${config.model} prep=${tPrep - tStart}ms llm=${tLlm - tPrep}ms send=${tSend - tLlm}ms total=${tSend - tStart}ms`,
+    )
+
+    // Optionally attach native WhatsApp product cards after the text lands.
     if (catalogProducts && catalogProducts.length > 0) {
       const mentions = extractProductMentions(text, catalogProducts)
       if (mentions.length > 0) {
-        // Resolve target WhatsApp config to check for meta_catalog_id
         let targetConfig: { meta_catalog_id?: string | null } | null = null
         if (conv.whatsapp_config_id) {
           const { data: cfg } = await db
@@ -201,14 +246,6 @@ export async function dispatchInboundToAiReply(
         }
       }
     }
-
-    await engineSendText({
-      accountId,
-      userId: configOwnerUserId,
-      conversationId,
-      contactId,
-      text,
-    })
   } catch (err) {
     console.error('[ai auto-reply] dispatch failed:', err)
   }

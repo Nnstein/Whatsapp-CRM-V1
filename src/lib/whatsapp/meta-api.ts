@@ -278,6 +278,44 @@ export async function sendTextMessage(
   return { messageId: data.messages[0].id }
 }
 
+export interface SendTypingIndicatorArgs {
+  phoneNumberId: string
+  accessToken: string
+  messageId: string
+}
+
+/**
+ * Mark an inbound message as read and display WhatsApp's native "typing..."
+ * indicator while the CRM prepares a reply. Best-effort: never throws and
+ * uses a short 3s timeout so it can never slow down or break webhook handling.
+ */
+export async function sendTypingIndicator(
+  args: SendTypingIndicatorArgs,
+): Promise<boolean> {
+  const { phoneNumberId, accessToken, messageId } = args
+  if (!phoneNumberId || !accessToken || !messageId) return false
+  const url = `${META_API_BASE}/${phoneNumberId}/messages`
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        messaging_product: 'whatsapp',
+        status: 'read',
+        message_id: messageId,
+        typing_indicator: { type: 'text' },
+      }),
+      signal: AbortSignal.timeout(3_000),
+    })
+    return response.ok
+  } catch {
+    return false
+  }
+}
+
 export type MediaKind = 'image' | 'video' | 'document' | 'audio'
 
 export interface SendMediaMessageArgs {

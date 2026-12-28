@@ -855,15 +855,17 @@ async function advanceCurrentNodeKey(
 
 export async function dispatchInboundToFlows(
   input: DispatchInboundInput & { isFirstInboundMessage: boolean },
-  options: { startNew?: boolean } = {},
+  options: { startNew?: boolean; skipActiveRunCheck?: boolean } = {},
 ): Promise<DispatchInboundResult> {
   const db = supabaseAdmin();
   try {
-    const activeRun = await loadActiveRunForContact(
-      db,
-      input.accountId,
-      input.contactId,
-    );
+    const activeRun = options.skipActiveRunCheck
+      ? null
+      : await loadActiveRunForContact(
+          db,
+          input.accountId,
+          input.contactId,
+        );
 
     // Idempotency — only matters if there's already a run for this
     // contact. For new runs, the partial unique index catches duplicate

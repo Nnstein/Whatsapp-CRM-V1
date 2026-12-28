@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { generateReply, parseGeneration } from './generate'
+import { buildSystemPrompt, MAX_OUTPUT_TOKENS } from './defaults'
 import { AiError, type AiConfig } from './types'
 
 function config(overrides: Partial<AiConfig> = {}): AiConfig {
@@ -255,5 +256,28 @@ describe('generateReply — Anthropic', () => {
     const body = JSON.parse(fetchMock.mock.calls[0][1].body)
     expect(body.messages[0].role).toBe('user')
     expect(body.messages).toHaveLength(1)
+  })
+})
+
+describe('buildSystemPrompt & token budget', () => {
+  it('caps MAX_OUTPUT_TOKENS for fast WhatsApp replies and summarizes long HTML product descriptions', () => {
+    expect(MAX_OUTPUT_TOKENS).toBeLessThanOrEqual(600)
+    const longHtml = `<p style="margin:6px 0px">${'Soft silky mineral foundation '.repeat(10)}</p>`
+    const prompt = buildSystemPrompt({
+      userPrompt: 'Help shoppers pick shades.',
+      mode: 'auto_reply',
+      catalogProducts: [
+        {
+          name: 'Mineral Foundation',
+          price: 13.5,
+          currency: 'KWD',
+          description: longHtml,
+          variants: [{ label: 'Ivory' }, { label: 'Latte' }],
+        },
+      ],
+    })
+    expect(prompt).not.toContain('<p style=')
+    expect(prompt).toContain('Mineral Foundation — KWD 13.5 [variants: Ivory, Latte]:')
+    expect(prompt).toContain('…')
   })
 })

@@ -65,12 +65,16 @@ export async function engineSendText(
 ): Promise<{ whatsapp_message_id: string }> {
   const db = supabaseAdmin()
 
-  const { data: contact, error: contactErr } = await db
-    .from('contacts')
-    .select('id, phone')
-    .eq('id', args.contactId)
-    .eq('account_id', args.accountId)
-    .maybeSingle()
+  const [contactRes, config] = await Promise.all([
+    db
+      .from('contacts')
+      .select('id, phone')
+      .eq('id', args.contactId)
+      .eq('account_id', args.accountId)
+      .maybeSingle(),
+    resolveConfigForAccountAndConversation(db, args.accountId, args.conversationId),
+  ])
+  const { data: contact, error: contactErr } = contactRes
   if (contactErr || !contact?.phone) {
     throw new Error('contact not found for this account')
   }
@@ -79,8 +83,6 @@ export async function engineSendText(
   if (!isValidE164(sanitized)) {
     throw new Error(`contact phone invalid: ${contact.phone}`)
   }
-
-  const config = await resolveConfigForAccountAndConversation(db, args.accountId, args.conversationId)
 
   const accessToken = decrypt(config.access_token)
 
@@ -112,30 +114,31 @@ export async function engineSendText(
   }
   if (lastError) throw lastError
 
-  if (workingPhone !== sanitized) {
-    await db.from('contacts').update({ phone: workingPhone }).eq('id', contact.id)
-  }
-
-  const { error: msgErr } = await db.from('messages').insert({
-    conversation_id: args.conversationId,
-    sender_type: 'bot',
-    content_type: 'text',
-    content_text: args.text,
-    message_id: waMessageId,
-    status: 'sent',
-  })
+  const nowIso = new Date().toISOString()
+  const [{ error: msgErr }] = await Promise.all([
+    db.from('messages').insert({
+      conversation_id: args.conversationId,
+      sender_type: 'bot',
+      content_type: 'text',
+      content_text: args.text,
+      message_id: waMessageId,
+      status: 'sent',
+    }),
+    db
+      .from('conversations')
+      .update({
+        last_message_text: args.text,
+        last_message_at: nowIso,
+        updated_at: nowIso,
+      })
+      .eq('id', args.conversationId),
+    workingPhone !== sanitized
+      ? db.from('contacts').update({ phone: workingPhone }).eq('id', contact.id)
+      : Promise.resolve({ error: null }),
+  ])
   if (msgErr) {
     throw new Error(`sent to Meta but DB insert failed: ${msgErr.message}`)
   }
-
-  await db
-    .from('conversations')
-    .update({
-      last_message_text: args.text,
-      last_message_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', args.conversationId)
 
   return { whatsapp_message_id: waMessageId }
 }
@@ -167,12 +170,16 @@ export async function engineSendMedia(
 ): Promise<{ whatsapp_message_id: string }> {
   const db = supabaseAdmin()
 
-  const { data: contact, error: contactErr } = await db
-    .from('contacts')
-    .select('id, phone')
-    .eq('id', args.contactId)
-    .eq('account_id', args.accountId)
-    .maybeSingle()
+  const [contactRes, config] = await Promise.all([
+    db
+      .from('contacts')
+      .select('id, phone')
+      .eq('id', args.contactId)
+      .eq('account_id', args.accountId)
+      .maybeSingle(),
+    resolveConfigForAccountAndConversation(db, args.accountId, args.conversationId),
+  ])
+  const { data: contact, error: contactErr } = contactRes
   if (contactErr || !contact?.phone) {
     throw new Error('contact not found for this account')
   }
@@ -181,8 +188,6 @@ export async function engineSendMedia(
   if (!isValidE164(sanitized)) {
     throw new Error(`contact phone invalid: ${contact.phone}`)
   }
-
-  const config = await resolveConfigForAccountAndConversation(db, args.accountId, args.conversationId)
 
   const accessToken = decrypt(config.access_token)
 

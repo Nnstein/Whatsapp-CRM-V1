@@ -124,6 +124,18 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
     expect(systemPrompt).toContain('Returns accepted within 30 days.')
   })
 
+  it('passes inboundText directly to retrieveKnowledge so it runs in parallel with context loading', async () => {
+    h.retrieveKnowledge.mockResolvedValue(['Free shipping over KWD 20.'])
+    await dispatchInboundToAiReply({ ...ARGS, inboundText: '  Do you have free shipping?  ' })
+    expect(h.retrieveKnowledge).toHaveBeenCalledWith(
+      expect.anything(),
+      'acct-1',
+      expect.anything(),
+      'Do you have free shipping?',
+    )
+    expect(h.engineSendText).toHaveBeenCalledTimes(1)
+  })
+
   it('stands down when an active message-level automation exists', async () => {
     h.state.autoResponders = [{ id: 'auto-1' }]
     await dispatchInboundToAiReply(ARGS)
