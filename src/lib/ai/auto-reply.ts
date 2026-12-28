@@ -8,6 +8,26 @@ import { latestUserMessage } from './query'
 import { engineSendText, engineSendProduct } from '@/lib/flows/meta-send'
 import { extractProductMentions, type ProductRef } from './product-suggest'
 import { startRelayHandoff } from '@/lib/handoff/relay-service'
+import { AiError } from './types'
+
+function isRetryableGenerationError(err: unknown): boolean {
+  if (err instanceof AiError) {
+    return (
+      err.code === 'empty_response' ||
+      err.code === 'network' ||
+      err.code === 'timeout' ||
+      (typeof err.status === 'number' && err.status >= 500)
+    )
+  }
+  return false
+}
+
+function buildFallbackHandoffMessage(triggeringText: string): string {
+  if (/[\u0600-\u06FF]/.test(triggeringText)) {
+    return 'عذراً على التأخير! سأقوم بتحويل رسالتك الآن إلى أحد أعضاء فريقنا لمساعدتك بشكل مباشر. 🙏'
+  }
+  return "Thanks for your patience! I'm connecting you with a team member who will reply shortly. 🙏"
+}
 
 interface DispatchArgs {
   /** Tenancy key — drives config, contact, and whatsapp_config lookups. */
@@ -20,6 +40,9 @@ interface DispatchArgs {
   /** Latest inbound customer text — when provided, knowledge retrieval runs
    *  in parallel with conversation history and catalog loading. */
   inboundText?: string
+  /** Set true when the caller already verified zero message/keyword
+   *  automations matched this inbound, skipping the redundant query. */
+  automationsChecked?: boolean
 }
 
 async function loadActiveCatalogProducts(
@@ -83,22 +106,32 @@ async function handoffOnReplyLimit(
 export async function dispatchInboundToAiReply(
   args: DispatchArgs,
 ): Promise<void> {
-  const { accountId, conversationId, contactId, configOwnerUserId, inboundText } = args
+  const {
+    accountId,
+    conversationId,
+    contactId,
+    configOwnerUserId,
+    inboundText,
+    automationsChecked,
+  } = args
   const tStart = Date.now()
 
   try {
     const db = supabaseAdmin()
 
-    // Parallelize eligibility gate reads (1 round-trip instead of 3).
+    // Parallelize eligibility gate reads (skipping the redundant automations
+    // query when the webhook already confirmed zero automations matched).
     const [config, autoRespondersRes, convRes] = await Promise.all([
       loadAiConfig(db, accountId),
-      db
-        .from('automations')
-        .select('id')
-        .eq('account_id', accountId)
-        .eq('is_active', true)
-        .in('trigger_type', ['new_message_received', 'keyword_match'])
-        .limit(1),
+      automationsChecked
+        ? Promise.resolve({ data: [] as { id: string }[], error: null })
+        : db
+            .from('automations')
+            .select('id')
+            .eq('account_id', accountId)
+            .eq('is_active', true)
+            .in('trigger_type', ['new_message_received'])
+            .limit(1),
       db
         .from('conversations')
         .select('assigned_agent_id, ai_autoreply_disabled, handling_mode, ai_reply_count, whatsapp_config_id')
@@ -106,30 +139,46 @@ export async function dispatchInboundToAiReply(
         .maybeSingle(),
     ])
 
-    if (!config || !config.autoReplyEnabled) return
+    if (!config || !config.autoReplyEnabled) {
+      console.info(`[ai-reply-skip] conv=${conversationId} reason=ai_disabled`)
+      return
+    }
 
     // Deterministic, user-configured responders win over the LLM — the
-    // caller already excludes messages a Flow consumed. Message-level
-    // automations (`new_message_received` / `keyword_match`) are
-    // dispatched independently for this same inbound and may send their
-    // own reply, so if the account has any active one we stand down to
-    // avoid double-texting the customer. (Relationship triggers like
-    // `first_inbound_message` don't count — they're not per-message
-    // auto-responders.)
-    if (autoRespondersRes.data && autoRespondersRes.data.length > 0) return
+    // caller already excludes messages a Flow consumed and (when
+    // `automationsChecked` is true) messages a keyword/message automation
+    // matched. When called directly without `automationsChecked`, only
+    // blanket `new_message_received` auto-responders stand down here so
+    // non-matching `keyword_match` automations never silence the AI.
+    if (autoRespondersRes.data && autoRespondersRes.data.length > 0) {
+      console.info(`[ai-reply-skip] conv=${conversationId} reason=active_auto_responder`)
+      return
+    }
 
     const { data: conv, error: convErr } = convRes
-    if (convErr || !conv) return
-    if (conv.assigned_agent_id) return // a human owns this thread
+    if (convErr || !conv) {
+      console.info(`[ai-reply-skip] conv=${conversationId} reason=conversation_not_found`)
+      return
+    }
+    if (conv.assigned_agent_id) {
+      console.info(`[ai-reply-skip] conv=${conversationId} reason=assigned_to_agent agent=${conv.assigned_agent_id}`)
+      return // a human owns this thread
+    }
     // handling_mode (migration 046) is the sticky AI/human gate; the legacy
     // ai_autoreply_disabled flag is kept in sync but no longer authoritative.
     const effectiveMode = (conv as { handling_mode?: string }).handling_mode
       ?? ((conv as { ai_autoreply_disabled?: boolean }).ai_autoreply_disabled ? 'human' : 'ai')
-    if (effectiveMode !== 'ai') return // handed off / turned off here
+    if (effectiveMode !== 'ai') {
+      console.info(`[ai-reply-skip] conv=${conversationId} reason=handling_mode_${effectiveMode}`)
+      return // handed off / turned off here
+    }
     // Cheap early-out; the authoritative cap check is the atomic claim
     // below (this read can race a concurrent inbound). Hand off to a human
     // with conversation summary + agent relay so the customer is never left hanging.
     if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) {
+      console.info(
+        `[ai-reply-skip] conv=${conversationId} reason=reply_cap_reached count=${conv.ai_reply_count}/${config.autoReplyMaxPerConversation}`,
+      )
       const ctxMessages = await buildConversationContext(db, conversationId).catch(() => [])
       await handoffOnReplyLimit(
         db,
@@ -153,13 +202,19 @@ export async function dispatchInboundToAiReply(
         loadActiveCatalogProducts(db, accountId),
         retrieveKnowledge(db, accountId, config, inboundText.trim()),
       ])
-      if (messages.length === 0) return
+      if (messages.length === 0) {
+        console.info(`[ai-reply-skip] conv=${conversationId} reason=empty_context`)
+        return
+      }
     } else {
       ;[messages, catalogProducts] = await Promise.all([
         buildConversationContext(db, conversationId),
         loadActiveCatalogProducts(db, accountId),
       ])
-      if (messages.length === 0) return
+      if (messages.length === 0) {
+        console.info(`[ai-reply-skip] conv=${conversationId} reason=empty_context`)
+        return
+      }
       knowledge = await retrieveKnowledge(
         db,
         accountId,
@@ -176,14 +231,88 @@ export async function dispatchInboundToAiReply(
     })
 
     const tPrep = Date.now()
-    const { text, handoff } = await generateReply({
-      config,
-      systemPrompt,
-      messages,
-    })
+    let generated: Awaited<ReturnType<typeof generateReply>>
+    try {
+      generated = await generateReply({
+        config,
+        systemPrompt,
+        messages,
+      })
+    } catch (firstErr) {
+      if (isRetryableGenerationError(firstErr)) {
+        const errCode = firstErr instanceof AiError ? firstErr.code : 'unknown'
+        console.warn(
+          `[ai auto-reply] retrying after ${errCode}:`,
+          firstErr instanceof Error ? firstErr.message : firstErr,
+        )
+        try {
+          generated = await generateReply({
+            config,
+            systemPrompt,
+            messages,
+          })
+        } catch (retryErr) {
+          console.error('[ai auto-reply] generation failed after retry, handing off to human:', retryErr)
+          const triggeringText = latestUserMessage(messages)
+          try {
+            const relayResult = await startRelayHandoff({
+              db,
+              accountId,
+              conversationId,
+              triggeringText,
+              note: 'AI assistant could not generate a reply — handed off to human',
+            })
+            if (relayResult?.outcome === 'fallback') {
+              await engineSendText({
+                accountId,
+                userId: configOwnerUserId,
+                conversationId,
+                contactId,
+                text: buildFallbackHandoffMessage(triggeringText),
+              }).catch((sendErr) => {
+                console.error('[ai auto-reply] fallback notice send failed:', sendErr)
+              })
+            }
+          } catch (handoffErr) {
+            console.error('[ai auto-reply] failure handoff failed:', handoffErr)
+          }
+          return
+        }
+      } else {
+        console.error('[ai auto-reply] generation failed, handing off to human:', firstErr)
+        const triggeringText = latestUserMessage(messages)
+        try {
+          const relayResult = await startRelayHandoff({
+            db,
+            accountId,
+            conversationId,
+            triggeringText,
+            note: 'AI assistant could not generate a reply — handed off to human',
+          })
+          if (relayResult?.outcome === 'fallback') {
+            await engineSendText({
+              accountId,
+              userId: configOwnerUserId,
+              conversationId,
+              contactId,
+              text: buildFallbackHandoffMessage(triggeringText),
+            }).catch((sendErr) => {
+              console.error('[ai auto-reply] fallback notice send failed:', sendErr)
+            })
+          }
+        } catch (handoffErr) {
+          console.error('[ai auto-reply] failure handoff failed:', handoffErr)
+        }
+        return
+      }
+    }
+    const { text, handoff } = generated
     const tLlm = Date.now()
 
     if (handoff || !text) {
+      console.info(
+        `[ai-reply-skip] conv=${conversationId} reason=${handoff ? 'handoff_triggered' : 'empty_llm_output'}`,
+      )
       // The model can't (or shouldn't) answer — funnel through the unified
       // WhatsApp agent relay (which falls back to CRM-only human ownership +
       // admin notification when relay is off / no agent resolves).
@@ -222,6 +351,7 @@ export async function dispatchInboundToAiReply(
       return
     }
     if (claimed !== true) {
+      console.info(`[ai-reply-skip] conv=${conversationId} reason=reply_cap_race_lost`)
       // Lost the per-conversation cap race — hand off cleanly instead of going silent.
       await handoffOnReplyLimit(
         db,

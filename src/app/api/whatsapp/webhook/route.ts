@@ -1112,6 +1112,7 @@ async function processMessage(
       contactId: contactRecord.id,
       configOwnerUserId,
       inboundText,
+      automationsChecked: true,
     })
   }
   const tReply = Date.now()

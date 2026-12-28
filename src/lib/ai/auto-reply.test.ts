@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import type { AiConfig } from './types'
+import { AiError, type AiConfig } from './types'
 
 // Shared, hoisted mock state so the module mocks can close over it.
 const h = vi.hoisted(() => ({
@@ -8,7 +8,12 @@ const h = vi.hoisted(() => ({
   retrieveKnowledge: vi.fn(),
   generateReply: vi.fn(),
   engineSendText: vi.fn(),
-  startRelayHandoff: vi.fn(async () => ({ outcome: 'active' as const, sessionId: 's1' })),
+  startRelayHandoff: vi.fn(
+    async (): Promise<{ outcome: 'active' | 'fallback' | 'queued' | 'awaiting_start'; sessionId?: string }> => ({
+      outcome: 'active',
+      sessionId: 's1',
+    }),
+  ),
   state: {
     conv: null as Record<string, unknown> | null,
     autoResponders: [] as { id: string }[],
@@ -143,6 +148,40 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
     expect(h.engineSendText).not.toHaveBeenCalled()
   })
 
+  it('proceeds when automationsChecked is true even if unrelated automations exist', async () => {
+    h.state.autoResponders = [{ id: 'auto-1' }]
+    await dispatchInboundToAiReply({ ...ARGS, automationsChecked: true })
+    expect(h.generateReply).toHaveBeenCalledTimes(1)
+    expect(h.engineSendText).toHaveBeenCalledTimes(1)
+  })
+
+  it('logs the skip reason when the reply cap is reached or thread is in human mode', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {})
+    h.state.conv = {
+      assigned_agent_id: null,
+      ai_autoreply_disabled: false,
+      handling_mode: 'human',
+      ai_reply_count: 0,
+    }
+    await dispatchInboundToAiReply(ARGS)
+    expect(infoSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[ai-reply-skip] conv=conv-1 reason=handling_mode_human'),
+    )
+
+    infoSpy.mockClear()
+    h.state.conv = {
+      assigned_agent_id: null,
+      ai_autoreply_disabled: false,
+      handling_mode: 'ai',
+      ai_reply_count: 3,
+    }
+    await dispatchInboundToAiReply(ARGS)
+    expect(infoSpy).toHaveBeenCalledWith(
+      expect.stringContaining('[ai-reply-skip] conv=conv-1 reason=reply_cap_reached count=3/3'),
+    )
+    infoSpy.mockRestore()
+  })
+
   it('hands off to a human relay instead of sending when the atomic slot claim loses the race', async () => {
     h.state.claim = false
     await dispatchInboundToAiReply(ARGS)
@@ -255,5 +294,48 @@ describe('dispatchInboundToAiReply — handoff', () => {
       }),
     )
     expect(h.state.rpcCalls).toHaveLength(0)
+  })
+
+  it('retries once on empty_response and succeeds when retry returns text', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    h.generateReply
+      .mockRejectedValueOnce(new AiError('google returned an empty response.', { code: 'empty_response' }))
+      .mockResolvedValueOnce({ text: 'Recovered answer!', handoff: false })
+
+    await dispatchInboundToAiReply(ARGS)
+
+    expect(h.generateReply).toHaveBeenCalledTimes(2)
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({ text: 'Recovered answer!' }),
+    )
+    expect(h.startRelayHandoff).not.toHaveBeenCalled()
+    warnSpy.mockRestore()
+  })
+
+  it('hands off and sends fallback notice when empty_response persists after retry', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    h.generateReply.mockRejectedValue(
+      new AiError('google returned an empty response.', { code: 'empty_response' }),
+    )
+    h.startRelayHandoff.mockResolvedValueOnce({ outcome: 'fallback' as const, sessionId: 's1' })
+
+    await dispatchInboundToAiReply(ARGS)
+
+    expect(h.generateReply).toHaveBeenCalledTimes(2)
+    expect(h.startRelayHandoff).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountId: 'acct-1',
+        conversationId: 'conv-1',
+        note: 'AI assistant could not generate a reply — handed off to human',
+      }),
+    )
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: expect.stringContaining('team member'),
+      }),
+    )
+    warnSpy.mockRestore()
+    errSpy.mockRestore()
   })
 })

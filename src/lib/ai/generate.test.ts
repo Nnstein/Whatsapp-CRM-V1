@@ -260,8 +260,8 @@ describe('generateReply — Anthropic', () => {
 })
 
 describe('buildSystemPrompt & token budget', () => {
-  it('caps MAX_OUTPUT_TOKENS for fast WhatsApp replies and summarizes long HTML product descriptions', () => {
-    expect(MAX_OUTPUT_TOKENS).toBeLessThanOrEqual(600)
+  it('sets MAX_OUTPUT_TOKENS to 1024 and summarizes long HTML product descriptions', () => {
+    expect(MAX_OUTPUT_TOKENS).toBe(1024)
     const longHtml = `<p style="margin:6px 0px">${'Soft silky mineral foundation '.repeat(10)}</p>`
     const prompt = buildSystemPrompt({
       userPrompt: 'Help shoppers pick shades.',
@@ -279,5 +279,185 @@ describe('buildSystemPrompt & token budget', () => {
     expect(prompt).not.toContain('<p style=')
     expect(prompt).toContain('Mineral Foundation — KWD 13.5 [variants: Ivory, Latte]:')
     expect(prompt).toContain('…')
+  })
+})
+
+describe('generateReply — Gemini reasoning effort & content parts', () => {
+  it('sends reasoning_effort=none for gemini-2.5-flash and low for gemini-2.5-pro', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(okResponse({ choices: [{ message: { content: 'Fast reply' } }] }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await generateReply({
+      config: config({ provider: 'google', model: 'gemini-2.5-flash' }),
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'Hi' }],
+    })
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).reasoning_effort).toBe('none')
+
+    await generateReply({
+      config: config({ provider: 'google', model: 'gemini-2.5-pro' }),
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'Hi' }],
+    })
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body).reasoning_effort).toBe('low')
+  })
+
+  it('omits reasoning_effort for gemini-2.0-flash and openai', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(okResponse({ choices: [{ message: { content: 'ok' } }] }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await generateReply({
+      config: config({ provider: 'google', model: 'gemini-2.0-flash' }),
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'Hi' }],
+    })
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).not.toHaveProperty('reasoning_effort')
+
+    await generateReply({
+      config: config({ provider: 'openai', model: 'gpt-4o-mini' }),
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'Hi' }],
+    })
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).not.toHaveProperty('reasoning_effort')
+  })
+
+  it('retries without reasoning_effort when Google rejects it with HTTP 400', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(errResponse(400, { error: { message: 'Unknown field reasoning_effort' } }))
+      .mockResolvedValueOnce(okResponse({ choices: [{ message: { content: 'Recovered reply' } }] }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const res = await generateReply({
+      config: config({ provider: 'google', model: 'gemini-2.5-flash' }),
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'Hi' }],
+    })
+    expect(res.text).toBe('Recovered reply')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).reasoning_effort).toBe('none')
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).not.toHaveProperty('reasoning_effort')
+    warnSpy.mockRestore()
+  })
+
+  it('extracts text from array-shaped content parts', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        okResponse({
+          choices: [
+            {
+              message: {
+                content: [
+                  { type: 'text', text: 'Hello ' },
+                  { type: 'text', text: 'from parts!' },
+                ],
+              },
+            },
+          ],
+        }),
+      ),
+    )
+
+    const res = await generateReply({
+      config: config({ provider: 'google', model: 'gemini-2.5-flash' }),
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'Hi' }],
+    })
+    expect(res.text).toBe('Hello from parts!')
+  })
+
+  it('sends max_completion_tokens and reasoning_effort=low for OpenAI GPT-5/Codex/o-series models', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(okResponse({ choices: [{ message: { content: 'ok' } }] }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await generateReply({
+      config: config({ provider: 'openai', model: 'gpt-5.4-mini' }),
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'Hi' }],
+    })
+    const gpt5Body = JSON.parse(fetchMock.mock.calls[0][1].body)
+    expect(gpt5Body.max_completion_tokens).toBe(1024)
+    expect(gpt5Body).not.toHaveProperty('max_tokens')
+    expect(gpt5Body.reasoning_effort).toBe('low')
+
+    await generateReply({
+      config: config({ provider: 'openai', model: 'codex-mini-latest' }),
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'Hi' }],
+    })
+    const codexBody = JSON.parse(fetchMock.mock.calls[1][1].body)
+    expect(codexBody.max_completion_tokens).toBe(1024)
+    expect(codexBody.reasoning_effort).toBe('low')
+  })
+
+  it('retries with max_completion_tokens when a custom gateway requests it', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        errResponse(400, { error: { message: "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead." } }),
+      )
+      .mockResolvedValueOnce(okResponse({ choices: [{ message: { content: 'Gateway ok' } }] }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const res = await generateReply({
+      config: config({
+        provider: 'custom',
+        baseUrl: 'https://proxy.example.com/v1',
+        model: 'custom-codex',
+      }),
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'Hi' }],
+    })
+    expect(res.text).toBe('Gateway ok')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body).max_completion_tokens).toBe(1024)
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).not.toHaveProperty('max_tokens')
+    warnSpy.mockRestore()
+  })
+
+  it('retries any reasoning model (e.g. Kimi/DeepSeek) with 4096 tokens on empty content + finish_reason=length', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        okResponse({
+          choices: [
+            {
+              finish_reason: 'length',
+              message: { content: '', reasoning_content: 'Thinking through shades...' },
+            },
+          ],
+        }),
+      )
+      .mockResolvedValueOnce(
+        okResponse({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: { content: 'Try Mineral Foundation in Ivory!' },
+            },
+          ],
+        }),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const res = await generateReply({
+      config: config({ provider: 'kimi', model: 'kimi-k2-thinking' }),
+      systemPrompt: 'sys',
+      messages: [{ role: 'user', content: 'Shade advice?' }],
+    })
+    expect(res.text).toBe('Try Mineral Foundation in Ivory!')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body).max_tokens).toBe(4096)
+    warnSpy.mockRestore()
   })
 })

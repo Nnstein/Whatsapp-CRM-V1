@@ -100,7 +100,7 @@ export const HANDOFF_SENTINEL = '[[HANDOFF]]'
 
 /** Cap on generated reply length — keeps WhatsApp replies short and
  *  bounds token spend & latency on the caller's own key. */
-export const MAX_OUTPUT_TOKENS = 600
+export const MAX_OUTPUT_TOKENS = 1024
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 const DEFAULT_CONTEXT_MESSAGE_LIMIT = 12
