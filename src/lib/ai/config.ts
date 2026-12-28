@@ -1,6 +1,11 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { decrypt } from '@/lib/whatsapp/encryption'
-import type { AiConfig, AiProvider } from './types'
+import {
+  DEFAULT_AUTO_ENRICH_RULES,
+  normalizeAutoEnrichRules,
+  type AiConfig,
+  type AiProvider,
+} from './types'
 
 interface AiConfigRow {
   provider: AiProvider
@@ -15,9 +20,13 @@ interface AiConfigRow {
   embeddings_api_key: string | null
   auto_enrich_contacts_enabled: boolean
   auto_enrich_max_messages: number
+  auto_enrich_rules?: unknown
 }
 
 const CONFIG_COLUMNS =
+  'provider, model, api_key, base_url, embeddings_base_url, system_prompt, is_active, auto_reply_enabled, auto_reply_max_per_conversation, embeddings_api_key, auto_enrich_contacts_enabled, auto_enrich_max_messages, auto_enrich_rules'
+
+const CONFIG_COLUMNS_NO_RULES =
   'provider, model, api_key, base_url, embeddings_base_url, system_prompt, is_active, auto_reply_enabled, auto_reply_max_per_conversation, embeddings_api_key, auto_enrich_contacts_enabled, auto_enrich_max_messages'
 
 const FALLBACK_COLUMNS =
@@ -43,6 +52,19 @@ export async function loadAiConfig(
     .eq('account_id', accountId)
     .maybeSingle()
 
+  // Defensive: if migration 056 (auto_enrich_rules) hasn't been executed yet, fall back cleanly.
+  if (error && (error.code === '42703' || error.message?.includes('auto_enrich_rules'))) {
+    const res = await db
+      .from('ai_configs')
+      .select(CONFIG_COLUMNS_NO_RULES)
+      .eq('account_id', accountId)
+      .maybeSingle()
+    data = res.data
+      ? ({ ...res.data, auto_enrich_rules: DEFAULT_AUTO_ENRICH_RULES } as unknown as typeof data)
+      : null
+    error = res.error
+  }
+
   // Defensive: if migration 034 hasn't been executed on the DB yet, fall back cleanly.
   if (error && (error.code === '42703' || error.message?.includes('base_url'))) {
     const res = await db
@@ -50,7 +72,14 @@ export async function loadAiConfig(
       .select(FALLBACK_COLUMNS)
       .eq('account_id', accountId)
       .maybeSingle()
-    data = res.data ? ({ ...res.data, base_url: null, embeddings_base_url: null } as unknown as typeof data) : null
+    data = res.data
+      ? ({
+          ...res.data,
+          base_url: null,
+          embeddings_base_url: null,
+          auto_enrich_rules: DEFAULT_AUTO_ENRICH_RULES,
+        } as unknown as typeof data)
+      : null
     error = res.error
   }
 
@@ -86,6 +115,7 @@ export async function loadAiConfig(
     embeddingsApiKey,
     autoEnrichContactsEnabled: row.auto_enrich_contacts_enabled ?? true,
     autoEnrichMaxMessages: row.auto_enrich_max_messages ?? 5,
+    autoEnrichRules: normalizeAutoEnrichRules(row.auto_enrich_rules),
   }
 }
 

@@ -27,7 +27,12 @@ import {
 import { SettingsPanelHead } from './settings-panel-head';
 import { AiKnowledgeCard } from './ai-knowledge';
 import { AI_PROVIDER_DEFAULT_MODEL, AI_PROVIDER_DEFAULT_BASE_URL } from '@/lib/ai/defaults';
-import type { AiProvider } from '@/lib/ai/types';
+import {
+  DEFAULT_AUTO_ENRICH_RULES,
+  normalizeAutoEnrichRules,
+  type AiProvider,
+  type AutoEnrichRules,
+} from '@/lib/ai/types';
 
 const MASKED_KEY = '••••••••••••••••';
 
@@ -80,6 +85,11 @@ export function AiConfig() {
   const [maxPerConversation, setMaxPerConversation] = useState(3);
   const [autoEnrichEnabled, setAutoEnrichEnabled] = useState(true);
   const [maxEnrichMessages, setMaxEnrichMessages] = useState(5);
+  const [autoEnrichRules, setAutoEnrichRules] = useState<AutoEnrichRules>({
+    ...DEFAULT_AUTO_ENRICH_RULES,
+    allowedIntentTags: [],
+  });
+  const [allowedTagsInput, setAllowedTagsInput] = useState('');
 
   const loadedAccountIdRef = useRef<string | null>(null);
 
@@ -105,6 +115,9 @@ export function AiConfig() {
         setMaxPerConversation(data.auto_reply_max_per_conversation ?? 3);
         setAutoEnrichEnabled(data.auto_enrich_contacts_enabled !== false);
         setMaxEnrichMessages(data.auto_enrich_max_messages ?? 5);
+        const rules = normalizeAutoEnrichRules(data.auto_enrich_rules);
+        setAutoEnrichRules(rules);
+        setAllowedTagsInput(rules.allowedIntentTags.join(', '));
         setHasStoredKey(Boolean(data.has_key));
         setApiKey(data.has_key ? MASKED_KEY : '');
         setKeyEdited(false);
@@ -139,6 +152,21 @@ export function AiConfig() {
   const embeddingsKeyPayload = () =>
     embeddingsKeyEdited ? embeddingsKey.trim() || null : undefined;
 
+  const parseAllowedTags = (raw: string): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(trimmed);
+      if (out.length >= 50) break;
+    }
+    return out;
+  };
+
   const buildBody = () => ({
     provider,
     model: model.trim(),
@@ -152,6 +180,11 @@ export function AiConfig() {
     auto_reply_max_per_conversation: maxPerConversation,
     auto_enrich_contacts_enabled: autoEnrichEnabled,
     auto_enrich_max_messages: maxEnrichMessages,
+    auto_enrich_rules: {
+      ...autoEnrichRules,
+      allowedIntentTags: parseAllowedTags(allowedTagsInput),
+      customInstructions: autoEnrichRules.customInstructions?.trim() || null,
+    },
   });
 
   const handleTest = async () => {
@@ -200,7 +233,8 @@ export function AiConfig() {
       });
       const data = await res.json();
       if (res.ok) {
-        toast.success('AI assistant saved.');
+        if (data.warning) toast.warning(data.warning);
+        else toast.success('AI assistant saved.');
         await fetchConfig();
       } else {
         toast.error(data.error ?? 'Failed to save.');
@@ -225,6 +259,8 @@ export function AiConfig() {
         setIsActive(false);
         setAutoReplyEnabled(false);
         setSystemPrompt('');
+        setAutoEnrichRules({ ...DEFAULT_AUTO_ENRICH_RULES, allowedIntentTags: [] });
+        setAllowedTagsInput('');
       } else {
         const data = await res.json();
         toast.error(data.error ?? 'Failed to remove.');
@@ -479,7 +515,7 @@ export function AiConfig() {
               <div>
                 <Label htmlFor="ai-max">Max auto-replies per conversation</Label>
                 <p className="text-xs text-muted-foreground">
-                  After this many bot replies in one thread, the bot goes quiet.
+                  After this many bot replies in one thread, the bot stops and hands the conversation off to a human agent (with summary &amp; WhatsApp relay).
                 </p>
               </div>
               <Input
@@ -537,6 +573,136 @@ export function AiConfig() {
                 disabled={disabled || !autoEnrichEnabled}
                 className="w-20"
               />
+            </div>
+
+            <div className="space-y-4 rounded-md border border-border bg-muted/20 p-4">
+              <div>
+                <p className="text-sm font-medium text-foreground">
+                  Auto-enrichment restrictions
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  Control exactly what the AI may save. It only uses details explicitly written by the customer in the chat.
+                </p>
+              </div>
+
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <p className="text-xs font-medium text-foreground">Extract Name</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Save when provided in chat; never infer from the WhatsApp username.
+                    </p>
+                  </div>
+                  <Switch
+                    checked={autoEnrichRules.extractName}
+                    onCheckedChange={(checked) =>
+                      setAutoEnrichRules((prev) => ({ ...prev, extractName: checked }))
+                    }
+                    disabled={disabled || !autoEnrichEnabled}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <p className="text-xs font-medium text-foreground">Extract Email</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Save only when explicitly written by the customer.
+                    </p>
+                  </div>
+                  <Switch
+                    checked={autoEnrichRules.extractEmail}
+                    onCheckedChange={(checked) =>
+                      setAutoEnrichRules((prev) => ({ ...prev, extractEmail: checked }))
+                    }
+                    disabled={disabled || !autoEnrichEnabled}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <p className="text-xs font-medium text-foreground">Extract Company</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Turn off for consumer stores (leaves company blank).
+                    </p>
+                  </div>
+                  <Switch
+                    checked={autoEnrichRules.extractCompany}
+                    onCheckedChange={(checked) =>
+                      setAutoEnrichRules((prev) => ({ ...prev, extractCompany: checked }))
+                    }
+                    disabled={disabled || !autoEnrichEnabled}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <p className="text-xs font-medium text-foreground">Extract Intent Tags</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Add short interest tags from customer messages.
+                    </p>
+                  </div>
+                  <Switch
+                    checked={autoEnrichRules.extractIntentTags}
+                    onCheckedChange={(checked) =>
+                      setAutoEnrichRules((prev) => ({ ...prev, extractIntentTags: checked }))
+                    }
+                    disabled={disabled || !autoEnrichEnabled}
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <p className="text-xs font-medium text-foreground">Block sensitive attributes</p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Never infer medical conditions, allergies, age, income, or other sensitive attributes.
+                    </p>
+                  </div>
+                  <Switch
+                    checked={autoEnrichRules.blockSensitiveAttributes}
+                    onCheckedChange={(checked) =>
+                      setAutoEnrichRules((prev) => ({ ...prev, blockSensitiveAttributes: checked }))
+                    }
+                    disabled={disabled || !autoEnrichEnabled}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-1.5 border-t border-border pt-3">
+                <Label htmlFor="ai-enrich-tags" className="text-xs">
+                  Allowed intent tags (comma-separated, optional)
+                </Label>
+                <Input
+                  id="ai-enrich-tags"
+                  value={allowedTagsInput}
+                  onChange={(e) => setAllowedTagsInput(e.target.value)}
+                  placeholder="face, eyes, lips, brushes, reorder, delivery, return, order support"
+                  disabled={disabled || !autoEnrichEnabled || !autoEnrichRules.extractIntentTags}
+                  className="text-xs"
+                />
+                <p className="text-[11px] text-muted-foreground">
+                  When set, only these exact tags can be applied. Leave empty to allow free-form tags.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="ai-enrich-custom" className="text-xs">
+                  Additional restrictions (optional)
+                </Label>
+                <Textarea
+                  id="ai-enrich-custom"
+                  value={autoEnrichRules.customInstructions ?? ''}
+                  onChange={(e) =>
+                    setAutoEnrichRules((prev) => ({
+                      ...prev,
+                      customInstructions: e.target.value,
+                    }))
+                  }
+                  placeholder="e.g. Ignore promotional phrases and nicknames. Only tag clear product or support intents."
+                  rows={3}
+                  disabled={disabled || !autoEnrichEnabled}
+                  className="text-xs"
+                />
+              </div>
             </div>
           </CardContent>
         </Card>

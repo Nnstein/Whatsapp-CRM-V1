@@ -8,7 +8,12 @@ import { checkRateLimit, rateLimitResponse, RATE_LIMITS } from '@/lib/rate-limit
 import { encrypt, decrypt } from '@/lib/whatsapp/encryption'
 import { validateAiCredentials } from '@/lib/ai/validate'
 import { embedTexts } from '@/lib/ai/embeddings'
-import { AiError, type AiProvider } from '@/lib/ai/types'
+import {
+  AiError,
+  DEFAULT_AUTO_ENRICH_RULES,
+  normalizeAutoEnrichRules,
+  type AiProvider,
+} from '@/lib/ai/types'
 import { resolveEmbeddingsBaseUrl } from '@/lib/ai/defaults'
 
 const VALID_PROVIDERS: AiProvider[] = [
@@ -40,10 +45,24 @@ export async function GET() {
     let { data, error } = await supabase
       .from('ai_configs')
       .select(
-        'provider, model, base_url, embeddings_base_url, system_prompt, is_active, auto_reply_enabled, auto_reply_max_per_conversation, api_key, embeddings_api_key, auto_enrich_contacts_enabled, auto_enrich_max_messages',
+        'provider, model, base_url, embeddings_base_url, system_prompt, is_active, auto_reply_enabled, auto_reply_max_per_conversation, api_key, embeddings_api_key, auto_enrich_contacts_enabled, auto_enrich_max_messages, auto_enrich_rules',
       )
       .eq('account_id', accountId)
       .maybeSingle()
+
+    if (error && (error.code === '42703' || error.message?.includes('auto_enrich_rules'))) {
+      const res = await supabase
+        .from('ai_configs')
+        .select(
+          'provider, model, base_url, embeddings_base_url, system_prompt, is_active, auto_reply_enabled, auto_reply_max_per_conversation, api_key, embeddings_api_key, auto_enrich_contacts_enabled, auto_enrich_max_messages',
+        )
+        .eq('account_id', accountId)
+        .maybeSingle()
+      data = res.data
+        ? ({ ...res.data, auto_enrich_rules: DEFAULT_AUTO_ENRICH_RULES } as unknown as typeof data)
+        : null
+      error = res.error
+    }
 
     if (error && (error.code === '42703' || error.message?.includes('base_url'))) {
       const res = await supabase
@@ -53,7 +72,16 @@ export async function GET() {
         )
         .eq('account_id', accountId)
         .maybeSingle()
-      data = res.data ? { ...res.data, base_url: null, embeddings_base_url: null, auto_enrich_contacts_enabled: true, auto_enrich_max_messages: 5 } : null
+      data = res.data
+        ? ({
+            ...res.data,
+            base_url: null,
+            embeddings_base_url: null,
+            auto_enrich_contacts_enabled: true,
+            auto_enrich_max_messages: 5,
+            auto_enrich_rules: DEFAULT_AUTO_ENRICH_RULES,
+          } as unknown as typeof data)
+        : null
       error = res.error
     }
 
@@ -72,6 +100,9 @@ export async function GET() {
       has_key: !!api_key,
       has_embeddings_key: !!embeddings_api_key,
       ...safe,
+      auto_enrich_rules: normalizeAutoEnrichRules(
+        (safe as { auto_enrich_rules?: unknown }).auto_enrich_rules,
+      ),
     })
   } catch (err) {
     return toErrorResponse(err)
@@ -129,6 +160,8 @@ export async function POST(request: Request) {
     let maxEnrich = Number(body.auto_enrich_max_messages)
     if (!Number.isFinite(maxEnrich)) maxEnrich = 5
     maxEnrich = Math.min(20, Math.max(1, Math.floor(maxEnrich)))
+
+    const autoEnrichRules = normalizeAutoEnrichRules(body.auto_enrich_rules)
 
     const rawKey = typeof body.api_key === 'string' ? body.api_key.trim() : ''
 
@@ -226,6 +259,7 @@ export async function POST(request: Request) {
       auto_reply_max_per_conversation: maxPer,
       auto_enrich_contacts_enabled: autoEnrichEnabled,
       auto_enrich_max_messages: maxEnrich,
+      auto_enrich_rules: autoEnrichRules,
     }
     if (rawEmbeddingsKey) {
       shared.embeddings_api_key = encrypt(rawEmbeddingsKey)
@@ -233,11 +267,27 @@ export async function POST(request: Request) {
       shared.embeddings_api_key = null
     }
 
+    const isMissingRulesColumn = (err: { code?: string; message?: string } | null) =>
+      Boolean(err && (err.code === '42703' || err.message?.includes('auto_enrich_rules')))
+
+    let rulesColumnPending = false
     if (existing) {
-      const { error: upErr } = await supabase
+      let { error: upErr } = await supabase
         .from('ai_configs')
         .update(encryptedKey ? { ...shared, api_key: encryptedKey } : shared)
         .eq('account_id', accountId)
+      if (isMissingRulesColumn(upErr)) {
+        rulesColumnPending = true
+        const { auto_enrich_rules: _omit, ...withoutRules } = shared
+        void _omit
+        const retry = await supabase
+          .from('ai_configs')
+          .update(
+            encryptedKey ? { ...withoutRules, api_key: encryptedKey } : withoutRules,
+          )
+          .eq('account_id', accountId)
+        upErr = retry.error
+      }
       if (upErr) {
         console.error('[ai/config POST] update error:', upErr)
         return NextResponse.json(
@@ -246,12 +296,24 @@ export async function POST(request: Request) {
         )
       }
     } else {
-      const { error: insErr } = await supabase.from('ai_configs').insert({
+      let { error: insErr } = await supabase.from('ai_configs').insert({
         account_id: accountId,
         created_by: userId,
         api_key: encryptedKey,
         ...shared,
       })
+      if (isMissingRulesColumn(insErr)) {
+        rulesColumnPending = true
+        const { auto_enrich_rules: _omit, ...withoutRules } = shared
+        void _omit
+        const retry = await supabase.from('ai_configs').insert({
+          account_id: accountId,
+          created_by: userId,
+          api_key: encryptedKey,
+          ...withoutRules,
+        })
+        insErr = retry.error
+      }
       if (insErr) {
         console.error('[ai/config POST] insert error:', insErr)
         return NextResponse.json(
@@ -261,6 +323,13 @@ export async function POST(request: Request) {
       }
     }
 
+    if (rulesColumnPending) {
+      return NextResponse.json({
+        success: true,
+        warning:
+          'Saved, but apply migration 056_ai_enrichment_restrictions.sql to persist enrichment restrictions.',
+      })
+    }
     return NextResponse.json({ success: true })
   } catch (err) {
     return toErrorResponse(err)

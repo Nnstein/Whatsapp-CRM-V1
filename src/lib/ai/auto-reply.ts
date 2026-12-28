@@ -60,6 +60,26 @@ async function loadActiveCatalogProducts(
  * reacting to a customer message that just landed — so no separate
  * window check is needed.
  */
+async function handoffOnReplyLimit(
+  db: ReturnType<typeof supabaseAdmin>,
+  accountId: string,
+  conversationId: string,
+  maxReplies: number,
+  triggeringText: string,
+): Promise<void> {
+  try {
+    await startRelayHandoff({
+      db,
+      accountId,
+      conversationId,
+      triggeringText,
+      note: `AI auto-reply limit reached (${maxReplies} replies)`,
+    })
+  } catch (err) {
+    console.error('[ai auto-reply] reply-limit startRelayHandoff failed:', err)
+  }
+}
+
 export async function dispatchInboundToAiReply(
   args: DispatchArgs,
 ): Promise<void> {
@@ -107,8 +127,19 @@ export async function dispatchInboundToAiReply(
       ?? ((conv as { ai_autoreply_disabled?: boolean }).ai_autoreply_disabled ? 'human' : 'ai')
     if (effectiveMode !== 'ai') return // handed off / turned off here
     // Cheap early-out; the authoritative cap check is the atomic claim
-    // below (this read can race a concurrent inbound).
-    if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) return
+    // below (this read can race a concurrent inbound). Hand off to a human
+    // with conversation summary + agent relay so the customer is never left hanging.
+    if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) {
+      const ctxMessages = await buildConversationContext(db, conversationId).catch(() => [])
+      await handoffOnReplyLimit(
+        db,
+        accountId,
+        conversationId,
+        config.autoReplyMaxPerConversation,
+        ctxMessages.length > 0 ? latestUserMessage(ctxMessages) : '',
+      )
+      return
+    }
 
     // Load conversation context, catalog, and knowledge in parallel when
     // `inboundText` is supplied by the webhook.
@@ -190,7 +221,17 @@ export async function dispatchInboundToAiReply(
       console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
       return
     }
-    if (claimed !== true) return // lost the per-conversation cap race
+    if (claimed !== true) {
+      // Lost the per-conversation cap race — hand off cleanly instead of going silent.
+      await handoffOnReplyLimit(
+        db,
+        accountId,
+        conversationId,
+        config.autoReplyMaxPerConversation,
+        latestUserMessage(messages),
+      )
+      return
+    }
 
     // Deliver the text reply FIRST so the customer never waits on optional
     // Meta catalog lookups or product card sends.

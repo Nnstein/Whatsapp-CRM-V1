@@ -6,7 +6,10 @@ import {
   parseExtractionResponse,
   extractContactDetails,
   isContactComplete,
+  buildExtractionSystemPrompt,
+  applyEnrichmentRules,
 } from './extract-contact'
+import { DEFAULT_AUTO_ENRICH_RULES } from './types'
 import type { AiConfig } from './types'
 
 
@@ -332,5 +335,79 @@ describe('extractContactDetails', () => {
     expect(result?.extracted_name).toBe('Bob')
     const [url] = fetchMock.mock.calls[0]
     expect(url).toContain('anthropic.com')
+  })
+})
+
+describe('auto-enrichment restrictions', () => {
+  it('builds system prompt respecting field toggles, allowlist, sensitive guard, and custom rules', () => {
+    const prompt = buildExtractionSystemPrompt({
+      ...DEFAULT_AUTO_ENRICH_RULES,
+      extractCompany: false,
+      allowedIntentTags: ['face', 'eyes', 'lips'],
+      blockSensitiveAttributes: true,
+      customInstructions: 'Never save nicknames.',
+    })
+    expect(prompt).toContain('NEVER infer or copy it from a WhatsApp display name or username')
+    expect(prompt).toContain('extracted_company: ALWAYS return null')
+    expect(prompt).toContain('face, eyes, lips')
+    expect(prompt).toContain('medical conditions, allergies, skin diagnoses, age, income')
+    expect(prompt).toContain('Never save nicknames.')
+  })
+
+  it('deterministically filters disabled fields and canonicalizes allowlisted intent tags', () => {
+    const filtered = applyEnrichmentRules(
+      {
+        extracted_name: 'Noura',
+        extracted_email: 'noura@example.com',
+        extracted_company: 'Acme',
+        detected_language: 'en',
+        intent_tags: ['FACE', 'Allergy', 'lips', 'face', 'reorder'],
+        summary_note: 'Looking for foundation',
+      },
+      {
+        extractName: true,
+        extractEmail: false,
+        extractCompany: false,
+        extractIntentTags: true,
+        allowedIntentTags: ['face', 'lips', 'reorder'],
+        blockSensitiveAttributes: true,
+        customInstructions: null,
+      },
+    )
+    expect(filtered.extracted_name).toBe('Noura')
+    expect(filtered.extracted_email).toBeNull()
+    expect(filtered.extracted_company).toBeNull()
+    expect(filtered.intent_tags).toEqual(['face', 'lips', 'reorder'])
+  })
+
+  it('treats contact as complete without company when extractCompany is disabled', () => {
+    expect(
+      isContactComplete(
+        {
+          phone: '+96550001234',
+          name: 'Noura',
+          email: 'noura@example.com',
+          company: null,
+        },
+        { ...DEFAULT_AUTO_ENRICH_RULES, extractCompany: false },
+      ),
+    ).toBe(true)
+
+    expect(
+      isContactComplete(
+        {
+          phone: '+96550001234',
+          name: 'Noura',
+          email: 'noura@example.com',
+          company: null,
+        },
+        {
+          ...DEFAULT_AUTO_ENRICH_RULES,
+          extractName: false,
+          extractEmail: false,
+          extractCompany: false,
+        },
+      ),
+    ).toBe(false)
   })
 })

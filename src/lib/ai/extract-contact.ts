@@ -1,5 +1,9 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import type { AiConfig } from './types'
+import {
+  normalizeAutoEnrichRules,
+  type AiConfig,
+  type AutoEnrichRules,
+} from './types'
 import { aiRequestTimeoutMs } from './defaults'
 import { generateOpenAi } from './providers/openai'
 import { generateAnthropic } from './providers/anthropic'
@@ -98,24 +102,94 @@ export function parseExtractionResponse(raw: string): ExtractedContactDetails | 
   }
 }
 
-const EXTRACTION_SYSTEM_PROMPT = `You are a contact-detail extractor for a WhatsApp CRM.
+export function buildExtractionSystemPrompt(rules: AutoEnrichRules): string {
+  const normalized = normalizeAutoEnrichRules(rules)
+  const fieldRules: string[] = [
+    '- Save ONLY information the customer explicitly wrote in the conversation messages below — never guess or infer.',
+    normalized.extractName
+      ? '- extracted_name: save only when the customer explicitly states their name in the chat. NEVER infer or copy it from a WhatsApp display name or username.'
+      : '- extracted_name: ALWAYS return null (disabled by store settings).',
+    normalized.extractEmail
+      ? '- extracted_email: save only when the customer explicitly writes their email address.'
+      : '- extracted_email: ALWAYS return null (disabled by store settings).',
+    normalized.extractCompany
+      ? '- extracted_company: leave null unless the customer explicitly mentions a company or organisation.'
+      : '- extracted_company: ALWAYS return null (disabled by store settings).',
+  ]
+
+  if (!normalized.extractIntentTags) {
+    fieldRules.push('- intent_tags: ALWAYS return [] (disabled by store settings).')
+  } else if (normalized.allowedIntentTags.length > 0) {
+    fieldRules.push(
+      `- intent_tags: use ONLY labels from this allowed list (exact match, max 5): ${normalized.allowedIntentTags.join(', ')}. Return [] if none clearly apply.`,
+    )
+  } else {
+    fieldRules.push(
+      '- intent_tags: short keyword labels describing explicit intent (e.g. "Wholesale", "Refund Request", "New Order"), max 5 items.',
+    )
+  }
+
+  if (normalized.blockSensitiveAttributes) {
+    fieldRules.push(
+      '- NEVER infer, extract, or mention medical conditions, allergies, skin diagnoses, age, income, ethnicity, religion, or other sensitive personal attributes in ANY field (including intent_tags and summary_note).',
+    )
+  }
+
+  const extraSection = normalized.customInstructions
+    ? `\n\nAdditional store restrictions:\n${normalized.customInstructions}`
+    : ''
+
+  return `You are a contact-detail extractor for a WhatsApp CRM.
 Read the conversation below and extract ONLY information the customer stated explicitly.
 Return a single JSON object — no markdown, no explanation — with exactly these keys:
 
 {
-  "extracted_name": "<full name the customer said they are, or null>",
-  "extracted_email": "<email address the customer gave, or null>",
-  "extracted_company": "<company or organisation the customer mentioned, or null>",
+  "extracted_name": "<full name the customer explicitly wrote, or null>",
+  "extracted_email": "<email address the customer explicitly wrote, or null>",
+  "extracted_company": "<company or organisation the customer explicitly wrote, or null>",
   "detected_language": "<primary language code used by customer: 'ar' for Gulf Arabic/Arabic, 'hi' for Hindi/Hinglish, or 'en' for English>",
   "intent_tags": ["<tag1>", "<tag2>"],
   "summary_note": "<one concise sentence summarising what the customer wants, or null>"
 }
 
 Rules:
-- Set a field to null if the customer did NOT explicitly state it — do not guess or infer.
-- intent_tags should be short keyword labels (e.g. "Wholesale", "Refund Request", "New Order").
-- Keep intent_tags to a maximum of 5 items.
-- Return only the JSON object. Do not include any other text.`
+${fieldRules.join('\n')}
+- Return only the JSON object. Do not include any other text.${extraSection}`
+}
+
+/** Enforce configured enrichment restrictions deterministically after LLM parsing. */
+export function applyEnrichmentRules(
+  details: ExtractedContactDetails,
+  rules: AutoEnrichRules,
+): ExtractedContactDetails {
+  const normalized = normalizeAutoEnrichRules(rules)
+  let intent_tags = normalized.extractIntentTags ? details.intent_tags : []
+
+  if (normalized.extractIntentTags && normalized.allowedIntentTags.length > 0) {
+    const allowMap = new Map(
+      normalized.allowedIntentTags.map((t) => [t.toLowerCase(), t]),
+    )
+    const seen = new Set<string>()
+    const filtered: string[] = []
+    for (const tag of intent_tags) {
+      const canonical = allowMap.get(tag.trim().toLowerCase())
+      if (!canonical) continue
+      const key = canonical.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      filtered.push(canonical)
+    }
+    intent_tags = filtered
+  }
+
+  return {
+    ...details,
+    extracted_name: normalized.extractName ? details.extracted_name : null,
+    extracted_email: normalized.extractEmail ? details.extracted_email : null,
+    extracted_company: normalized.extractCompany ? details.extracted_company : null,
+    intent_tags,
+  }
+}
 
 /**
  * Call the AI to extract contact details from conversation messages.
@@ -129,12 +203,13 @@ export async function extractContactDetails(
   // but make the transcript readable.
   if (messages.length === 0) return null
 
+  const rules = normalizeAutoEnrichRules(config.autoEnrichRules)
   const timeoutMs = Math.min(aiRequestTimeoutMs(), 20_000) // cap at 20s for enrichment
 
   const providerArgs = {
     apiKey: config.apiKey,
     model: config.model,
-    systemPrompt: EXTRACTION_SYSTEM_PROMPT,
+    systemPrompt: buildExtractionSystemPrompt(rules),
     messages,
     timeoutMs,
   }
@@ -151,7 +226,8 @@ export async function extractContactDetails(
     return null
   }
 
-  return parseExtractionResponse(raw)
+  const parsed = parseExtractionResponse(raw)
+  return parsed ? applyEnrichmentRules(parsed, rules) : null
 }
 
 // ============================================================
@@ -159,16 +235,24 @@ export async function extractContactDetails(
 // ============================================================
 
 /**
- * Checks if a contact profile is fully completed.
- * A profile is complete when it has a real name (not blank, not phone number),
- * a valid email, and a company.
+ * Checks if a contact profile is fully completed for the enabled enrichment fields.
+ * If all three profile fields are disabled, returns false so intent tags / notes
+ * can still be evaluated up to `autoEnrichMaxMessages`.
  */
-export function isContactComplete(contact: {
-  phone?: string | null
-  name?: string | null
-  email?: string | null
-  company?: string | null
-}): boolean {
+export function isContactComplete(
+  contact: {
+    phone?: string | null
+    name?: string | null
+    email?: string | null
+    company?: string | null
+  },
+  rules?: AutoEnrichRules,
+): boolean {
+  const normalized = normalizeAutoEnrichRules(rules)
+  if (!normalized.extractName && !normalized.extractEmail && !normalized.extractCompany) {
+    return false
+  }
+
   const phoneVal = contact.phone ? contact.phone.trim() : ''
   const nameVal = contact.name ? contact.name.trim() : ''
   const emailVal = contact.email ? contact.email.trim() : ''
@@ -178,7 +262,10 @@ export function isContactComplete(contact: {
   const hasEmail = emailVal !== ''
   const hasCompany = companyVal !== ''
 
-  return hasRealName && hasEmail && hasCompany
+  if (normalized.extractName && !hasRealName) return false
+  if (normalized.extractEmail && !hasEmail) return false
+  if (normalized.extractCompany && !hasCompany) return false
+  return true
 }
 
 // ============================================================
@@ -341,8 +428,10 @@ export async function dispatchContactEnrichment(args: EnrichArgs): Promise<void>
 
     if (contactErr || !contact) return
 
-    // Stop auto-enrichment as soon as all contact details are successfully completed & saved!
-    if (isContactComplete(contact)) return
+    const rules = normalizeAutoEnrichRules(config.autoEnrichRules)
+
+    // Stop auto-enrichment as soon as all enabled contact details are completed & saved!
+    if (isContactComplete(contact, rules)) return
 
     // Check how many customer messages exist in this conversation.
     const { count: customerMsgCount } = await db
@@ -380,17 +469,19 @@ export async function dispatchContactEnrichment(args: EnrichArgs): Promise<void>
     const details = await extractContactDetails(config, messages)
     if (!details) return
 
+    const restricted = applyEnrichmentRules(details, rules)
+
     // Nothing useful extracted — skip DB writes.
     const hasAnything =
-      details.extracted_name ||
-      details.extracted_email ||
-      details.extracted_company ||
-      details.intent_tags.length > 0 ||
-      details.summary_note
+      restricted.extracted_name ||
+      restricted.extracted_email ||
+      restricted.extracted_company ||
+      restricted.intent_tags.length > 0 ||
+      restricted.summary_note
 
     if (!hasAnything) return
 
-    await applyContactEnrichment(db, contact, details)
+    await applyContactEnrichment(db, contact, restricted)
   } catch (err) {
     console.error('[ai enrich] dispatchContactEnrichment failed:', err)
   }
