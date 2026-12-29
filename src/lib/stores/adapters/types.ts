@@ -60,7 +60,7 @@ export interface UniversalStoreAdapter {
   /** Fetch normalized product list from store API (if supported by platform) */
   fetchProducts?(
     credentials: Record<string, unknown>,
-    options?: { preferredLanguage?: string }
+    options?: { preferredLanguage?: string; defaultCurrency?: string }
   ): Promise<NormalizedProduct[]>;
 
   /** Generate store pre-filled checkout link for a cart (if supported by platform) */

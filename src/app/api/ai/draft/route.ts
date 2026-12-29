@@ -7,6 +7,7 @@ import { retrieveKnowledge } from '@/lib/ai/knowledge'
 import { generateReply } from '@/lib/ai/generate'
 import { buildSystemPrompt } from '@/lib/ai/defaults'
 import { latestUserMessage } from '@/lib/ai/query'
+import { loadAiStoreContext } from '@/lib/ai/store-context'
 import { AiError } from '@/lib/ai/types'
 
 /**
@@ -87,19 +88,29 @@ export async function POST(request: Request) {
       )
     }
 
-    // Ground the draft in the account's knowledge base (best-effort —
-    // returns [] when there's no KB or retrieval fails).
-    const knowledge = await retrieveKnowledge(
-      supabase,
-      accountId,
-      config,
-      latestUserMessage(messages),
-    )
+    // Ground the draft in the account's knowledge base, connected stores, and active catalog.
+    const latestQuery = latestUserMessage(messages)
+    const conversationText = messages
+      .slice(-6)
+      .map((m) => m.content)
+      .join('\n')
+
+    const [knowledge, storeContext] = await Promise.all([
+      retrieveKnowledge(supabase, accountId, config, latestQuery),
+      loadAiStoreContext(supabase, accountId, {
+        latestQuery,
+        conversationText,
+      }),
+    ])
 
     const systemPrompt = buildSystemPrompt({
       userPrompt: config.systemPrompt,
       mode: 'draft',
       knowledge,
+      defaultCurrency: storeContext.defaultCurrency,
+      storeContext,
+      catalogProducts:
+        storeContext.products.length > 0 ? storeContext.products : undefined,
     })
 
     const { text } = await generateReply({ config, systemPrompt, messages })

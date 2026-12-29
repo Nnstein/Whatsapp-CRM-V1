@@ -8,6 +8,8 @@ export interface CartRealtimeClient {
   removeChannel: (channel: CartRealtimeChannel) => unknown
 }
 
+let channelSeq = 0
+
 /** Refresh the visible cart after the webhook atomically replaces its snapshot. */
 export function subscribeToCartChanges(
   client: CartRealtimeClient,
@@ -15,7 +17,7 @@ export function subscribeToCartChanges(
   onChange: () => void,
 ): () => void {
   const channel = client
-    .channel(`cart:${contactId}`)
+    .channel(`cart:${contactId}:${++channelSeq}`)
     .on('postgres_changes', {
       event: '*',
       schema: 'public',

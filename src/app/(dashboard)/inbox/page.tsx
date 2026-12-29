@@ -71,6 +71,7 @@ export default function InboxPage() {
    */
   const [contactPanelOpen, setContactPanelOpen] = useState(true);
   const [mobileContextOpen, setMobileContextOpen] = useState(false);
+  const [isDesktop, setIsDesktop] = useState(false);
   const [deepLinkError, setDeepLinkError] = useState<string | null>(null);
   useEffect(() => {
     try {
@@ -79,6 +80,17 @@ export default function InboxPage() {
     } catch {
       // localStorage can throw in private-browsing / sandboxed contexts.
     }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(min-width: 1024px)");
+    const sync = () => setIsDesktop(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
   }, []);
 
   const handleToggleContactPanel = useCallback(() => {
@@ -837,7 +849,7 @@ export default function InboxPage() {
             agent hasn't collapsed it via the thread-header toggle (#258).
             On mobile it's always hidden (the `lg:block` below), so the
             toggle — which is itself desktop-only — never affects it. */}
-        {contactPanelOpen && (
+        {isDesktop && contactPanelOpen && (
           <div className="hidden h-full min-h-0 shrink-0 overflow-hidden lg:flex">
             <ContactSidebar
               contact={activeContact}
@@ -859,12 +871,14 @@ export default function InboxPage() {
             </SheetTitle>
           </SheetHeader>
           <div className="min-h-0 flex-1 overflow-hidden">
-            <ContactSidebar
-              contact={activeContact}
-              conversationId={activeConversation?.id}
-              activeRelaySession={activeRelaySession}
-              className="w-full border-l-0"
-            />
+            {mobileContextOpen && !isDesktop && (
+              <ContactSidebar
+                contact={activeContact}
+                conversationId={activeConversation?.id}
+                activeRelaySession={activeRelaySession}
+                className="w-full border-l-0"
+              />
+            )}
           </div>
         </SheetContent>
       </Sheet>

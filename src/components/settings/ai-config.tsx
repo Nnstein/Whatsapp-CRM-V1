@@ -467,6 +467,16 @@ export function AiConfig() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
+            <div className="rounded-md border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
+              <span className="font-medium text-foreground">
+                Connected stores &amp; catalog are automatic:
+              </span>{' '}
+              Your AI agent already reads your connected store info, active
+              product catalog (prices, sale prices, variants, stock, and
+              descriptions), and knowledge base directly. Use the box below only
+              for brand tone, policies, and escalation rules — no need to list
+              your products manually.
+            </div>
             <div className="space-y-2">
               <Label htmlFor="ai-prompt">Business context & instructions</Label>
               <Textarea

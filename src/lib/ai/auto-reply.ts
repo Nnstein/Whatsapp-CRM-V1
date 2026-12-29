@@ -6,7 +6,8 @@ import { generateReply } from './generate'
 import { buildSystemPrompt } from './defaults'
 import { latestUserMessage } from './query'
 import { engineSendText, engineSendProduct } from '@/lib/flows/meta-send'
-import { extractProductMentions, type ProductRef } from './product-suggest'
+import { extractProductMentions } from './product-suggest'
+import { loadAiStoreContext } from './store-context'
 import { startRelayHandoff } from '@/lib/handoff/relay-service'
 import { AiError } from './types'
 
@@ -45,44 +46,6 @@ interface DispatchArgs {
   automationsChecked?: boolean
 }
 
-async function loadActiveCatalogProducts(
-  db: ReturnType<typeof supabaseAdmin>,
-  accountId: string,
-): Promise<ProductRef[] | null> {
-  try {
-    const { data: prods } = await db
-      .from('catalog_products')
-      .select('id, name, price, currency, description, variants')
-      .eq('account_id', accountId)
-      .eq('is_active', true)
-      .order('sort_order', { ascending: true })
-      .limit(30)
-    return prods ?? null
-  } catch {
-    // Non-fatal catalog context query (and keeps minimal DB mocks happy).
-    return null
-  }
-}
-
-/**
- * AI auto-reply for a freshly-arrived inbound message.
- *
- * Invoked from the WhatsApp webhook's `after()` block, only when no
- * deterministic flow consumed the message (flows win). Mirrors the flow
- * runner's contract: it owns its try/catch and NEVER throws — a failing
- * or slow LLM call must not affect the webhook's 200 to Meta.
- *
- * Eligibility gates (any → silent no-op):
- *   - AI off / auto-reply disabled for the account
- *   - a human agent is assigned (they own the thread)
- *   - auto-reply was disabled for this conversation (prior handoff)
- *   - the per-conversation reply cap is reached
- *   - there's nothing to reply to
- *
- * The 24h WhatsApp session window is inherently open here — we're
- * reacting to a customer message that just landed — so no separate
- * window check is needed.
- */
 async function handoffOnReplyLimit(
   db: ReturnType<typeof supabaseAdmin>,
   accountId: string,
@@ -205,16 +168,13 @@ export async function dispatchInboundToAiReply(
       return
     }
 
-    // Load conversation context, catalog, and knowledge in parallel when
-    // `inboundText` is supplied by the webhook.
+    // Load conversation context, connected store/catalog context, and knowledge in parallel.
     let messages: Awaited<ReturnType<typeof buildConversationContext>>
-    let catalogProducts: ProductRef[] | null
     let knowledge: string[]
 
     if (inboundText && inboundText.trim()) {
-      ;[messages, catalogProducts, knowledge] = await Promise.all([
+      ;[messages, knowledge] = await Promise.all([
         buildConversationContext(db, conversationId),
-        loadActiveCatalogProducts(db, accountId),
         retrieveKnowledge(db, accountId, config, inboundText.trim()),
       ])
       if (messages.length === 0) {
@@ -222,10 +182,7 @@ export async function dispatchInboundToAiReply(
         return
       }
     } else {
-      ;[messages, catalogProducts] = await Promise.all([
-        buildConversationContext(db, conversationId),
-        loadActiveCatalogProducts(db, accountId),
-      ])
+      messages = await buildConversationContext(db, conversationId)
       if (messages.length === 0) {
         console.info(`[ai-reply-skip] conv=${conversationId} reason=empty_context`)
         return
@@ -238,11 +195,24 @@ export async function dispatchInboundToAiReply(
       )
     }
 
+    const latestQuery = inboundText?.trim() || latestUserMessage(messages)
+    const conversationText = messages
+      .slice(-6)
+      .map((m) => m.content)
+      .join('\n')
+    const storeContext = await loadAiStoreContext(db, accountId, {
+      latestQuery,
+      conversationText,
+    })
+    const catalogProducts = storeContext.products
+
     const systemPrompt = buildSystemPrompt({
       userPrompt: config.systemPrompt,
       mode: 'auto_reply',
       knowledge,
-      catalogProducts: catalogProducts ?? undefined,
+      defaultCurrency: storeContext.defaultCurrency,
+      storeContext,
+      catalogProducts: catalogProducts.length > 0 ? catalogProducts : undefined,
     })
 
     const tPrep = Date.now()

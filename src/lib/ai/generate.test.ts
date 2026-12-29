@@ -262,7 +262,7 @@ describe('generateReply — Anthropic', () => {
 describe('buildSystemPrompt & token budget', () => {
   it('sets MAX_OUTPUT_TOKENS to 1024 and summarizes long HTML product descriptions', () => {
     expect(MAX_OUTPUT_TOKENS).toBe(1024)
-    const longHtml = `<p style="margin:6px 0px">${'Soft silky mineral foundation '.repeat(10)}</p>`
+    const longHtml = `<p style="margin:6px 0px">${'Soft silky mineral foundation '.repeat(30)}</p>`
     const prompt = buildSystemPrompt({
       userPrompt: 'Help shoppers pick shades.',
       mode: 'auto_reply',

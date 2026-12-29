@@ -109,6 +109,29 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     setMode(mode === "dark" ? "light" : "dark");
   }, [mode, setMode]);
 
+  // Re-sync from localStorage on mount and on bfcache/back-forward restore
+  // (`pageshow`) so navigating back from an error page never leaves the mode flipped.
+  useEffect(() => {
+    function syncFromStorage() {
+      try {
+        const storedTheme = localStorage.getItem(STORAGE_KEY);
+        const nextTheme = isThemeId(storedTheme) ? storedTheme : DEFAULT_THEME;
+        document.documentElement.dataset.theme = nextTheme;
+        setThemeState(nextTheme);
+
+        const storedMode = localStorage.getItem(MODE_STORAGE_KEY);
+        const nextMode = isMode(storedMode) ? storedMode : DEFAULT_MODE;
+        document.documentElement.dataset.mode = nextMode;
+        setModeState(nextMode);
+      } catch {
+        // Ignore storage errors in restricted contexts.
+      }
+    }
+    syncFromStorage();
+    window.addEventListener("pageshow", syncFromStorage);
+    return () => window.removeEventListener("pageshow", syncFromStorage);
+  }, []);
+
   // Sync from other tabs — change theme or mode in tab A, tab B
   // catches up without a refresh.
   useEffect(() => {

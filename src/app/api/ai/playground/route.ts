@@ -6,20 +6,54 @@ import { retrieveKnowledge } from '@/lib/ai/knowledge'
 import { generateReply } from '@/lib/ai/generate'
 import { buildSystemPrompt } from '@/lib/ai/defaults'
 import { latestUserMessage } from '@/lib/ai/query'
+import { loadAiStoreContext } from '@/lib/ai/store-context'
 import { AiError, type ChatMessage } from '@/lib/ai/types'
 
 // Keep the tested transcript bounded, mirroring the live context window.
 const MAX_TURNS = 20
 
 /**
+ * GET /api/ai/playground  (agent+)
+ *
+ * Returns a lightweight summary of the live connected context available to the
+ * AI agent (connected stores, active product count, categories, currency, and
+ * knowledge-base document count) so Setup and Playground show clearly what the
+ * agent can already access.
+ */
+export async function GET() {
+  try {
+    const { supabase, accountId } = await requireRole('agent')
+
+    const [storeContext, kbRes] = await Promise.all([
+      loadAiStoreContext(supabase, accountId, { maxProducts: 0 }),
+      Promise.resolve(
+        supabase
+          .from('ai_knowledge_documents')
+          .select('id', { count: 'exact', head: true })
+          .eq('account_id', accountId),
+      ).catch(() => ({ count: 0 })),
+    ])
+
+    return NextResponse.json({
+      accountName: storeContext.accountName,
+      defaultCurrency: storeContext.defaultCurrency,
+      stores: storeContext.stores,
+      activeProductCount: storeContext.totalCatalogCount,
+      categories: storeContext.categories,
+      knowledgeDocCount: typeof kbRes?.count === 'number' ? kbRes.count : 0,
+    })
+  } catch (err) {
+    return toErrorResponse(err)
+  }
+}
+
+/**
  * POST /api/ai/playground  (agent+)
  *
  * Test-chat with the account's agent WITHOUT touching WhatsApp. Runs the
  * exact same path the auto-reply bot uses — knowledge-base retrieval +
- * `auto_reply` system prompt + the configured provider — so what you see
- * here is what a real customer would get. Reads the config even when the
- * master switch is off (requireActive:false) so you can try it before
- * going live. Stateless: the client sends the running transcript each turn.
+ * connected store/catalog context + `auto_reply` system prompt + configured
+ * provider — so what you see here matches what a real customer gets.
  */
 export async function POST(request: Request) {
   try {
@@ -72,20 +106,42 @@ export async function POST(request: Request) {
       )
     }
 
-    const knowledge = await retrieveKnowledge(
-      supabase,
-      accountId,
-      config,
-      latestUserMessage(messages),
-    )
+    const latestQuery = latestUserMessage(messages)
+    const conversationText = messages
+      .slice(-6)
+      .map((m) => m.content)
+      .join('\n')
+
+    const [knowledge, storeContext] = await Promise.all([
+      retrieveKnowledge(supabase, accountId, config, latestQuery),
+      loadAiStoreContext(supabase, accountId, {
+        latestQuery,
+        conversationText,
+      }),
+    ])
+
     const systemPrompt = buildSystemPrompt({
       userPrompt: config.systemPrompt,
       mode: 'auto_reply',
       knowledge,
+      defaultCurrency: storeContext.defaultCurrency,
+      storeContext,
+      catalogProducts:
+        storeContext.products.length > 0 ? storeContext.products : undefined,
     })
 
     const { text, handoff } = await generateReply({ config, systemPrompt, messages })
-    return NextResponse.json({ reply: text, handoff })
+    return NextResponse.json({
+      reply: text,
+      handoff,
+      context: {
+        storeCount: storeContext.stores.length,
+        activeProductCount: storeContext.totalCatalogCount,
+        matchedProductCount: storeContext.products.filter((p) => p.isMatched).length,
+        knowledgeCount: knowledge.length,
+        defaultCurrency: storeContext.defaultCurrency,
+      },
+    })
   } catch (err) {
     if (err instanceof AiError) {
       return NextResponse.json(

@@ -76,15 +76,35 @@ function extractZidImageUrl(img: unknown): string | null {
   return null;
 }
 
+function extractCurrencyCode(value: unknown): string | null {
+  if (typeof value === 'string' && value.trim()) {
+    return value.trim().toUpperCase();
+  }
+  if (value && typeof value === 'object') {
+    const rec = value as Record<string, unknown>;
+    for (const key of ['code', 'iso_code', 'currency_code']) {
+      const candidate = rec[key];
+      if (typeof candidate === 'string' && candidate.trim()) {
+        return candidate.trim().toUpperCase();
+      }
+    }
+  }
+  return null;
+}
+
 export const zidAdapter: UniversalStoreAdapter = {
   id: 'zid',
   label: 'Zid',
 
   async fetchProducts(
     credentials: Record<string, unknown>,
-    options?: { preferredLanguage?: string },
+    options?: { preferredLanguage?: string; defaultCurrency?: string },
   ): Promise<NormalizedProduct[]> {
     const preferredLang = normalizeLanguageCode(options?.preferredLanguage);
+    const fallbackCurrency =
+      typeof options?.defaultCurrency === 'string' && options.defaultCurrency.trim()
+        ? options.defaultCurrency.trim().toUpperCase()
+        : 'SAR';
     const jsonStr = typeof credentials === 'string' ? credentials : JSON.stringify(credentials);
     const parsedCreds = parseZidCredentials(jsonStr);
 
@@ -120,6 +140,7 @@ export const zidAdapter: UniversalStoreAdapter = {
     const MAX_PAGES = 20; // up to 1,000 products per sync
 
     const rawProducts: Array<Record<string, unknown>> = [];
+    let bodyCurrency: string | null = null;
     for (let page = 1; page <= MAX_PAGES; page++) {
       const response = await fetch(
         `${ZID_API_BASE}/products/?page=${page}&page_size=${PER_PAGE}`,
@@ -151,6 +172,12 @@ export const zidAdapter: UniversalStoreAdapter = {
       }
 
       const body = await response.json();
+      if (!bodyCurrency) {
+        bodyCurrency =
+          extractCurrencyCode(body?.currency) ??
+          extractCurrencyCode(body?.store?.currency) ??
+          extractCurrencyCode(body?.data?.currency);
+      }
       const pageProducts = Array.isArray(body?.products)
         ? body.products
         : Array.isArray(body?.data?.products)
@@ -265,7 +292,11 @@ export const zidAdapter: UniversalStoreAdapter = {
         description,
         price,
         salePrice,
-        currency: typeof p.currency === 'string' && p.currency.trim() ? p.currency.trim() : 'SAR',
+        currency:
+          extractCurrencyCode(p.currency) ??
+          extractCurrencyCode(p.currency_code) ??
+          bodyCurrency ??
+          fallbackCurrency,
         quantity,
         imageUrl,
         images,

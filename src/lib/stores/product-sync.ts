@@ -199,22 +199,42 @@ export async function syncStoreCatalog(
       }
     }
 
-    // 4. Resolve workspace preferred language (default 'en') and fetch products
+    // 4. Resolve workspace preferred language (default 'en') and default currency
     let preferredLanguage = 'en';
+    let defaultCurrency: string | undefined;
     try {
-      const { data: acct } = await db
+      const { data: acct, error: acctErr } = await db
         .from('accounts')
-        .select('default_language')
+        .select('default_language, default_currency')
         .eq('id', accountId)
         .maybeSingle();
-      preferredLanguage = normalizeLanguageCode(
-        (acct as { default_language?: string | null } | null)?.default_language
-      );
+      if (acctErr && isMissingColumnError(acctErr, 'default_language')) {
+        const { data: fallbackAcct } = await db
+          .from('accounts')
+          .select('default_currency')
+          .eq('id', accountId)
+          .maybeSingle();
+        const rawCurr = (fallbackAcct as { default_currency?: string | null } | null)?.default_currency;
+        if (typeof rawCurr === 'string' && rawCurr.trim()) {
+          defaultCurrency = rawCurr.trim().toUpperCase();
+        }
+      } else {
+        preferredLanguage = normalizeLanguageCode(
+          (acct as { default_language?: string | null } | null)?.default_language
+        );
+        const rawCurr = (acct as { default_currency?: string | null } | null)?.default_currency;
+        if (typeof rawCurr === 'string' && rawCurr.trim()) {
+          defaultCurrency = rawCurr.trim().toUpperCase();
+        }
+      }
     } catch {
       preferredLanguage = 'en';
     }
 
-    const products = await adapter.fetchProducts(rawCredentials, { preferredLanguage });
+    const products = await adapter.fetchProducts(rawCredentials, {
+      preferredLanguage,
+      ...(defaultCurrency ? { defaultCurrency } : {}),
+    });
     const dedupedProducts = dedupeProductsByExternalId(products);
     const updatedAt = new Date().toISOString();
 

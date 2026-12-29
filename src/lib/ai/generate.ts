@@ -9,6 +9,8 @@ export interface GenerateArgs {
   systemPrompt: string
   /** Recent conversation turns, oldest first. */
   messages: ChatMessage[]
+  /** Optional per-call timeout override (ms). */
+  timeoutMs?: number
 }
 
 /**
@@ -18,7 +20,7 @@ export interface GenerateArgs {
  */
 export async function generateReply(args: GenerateArgs): Promise<GenerateResult> {
   const { config, systemPrompt, messages } = args
-  const timeoutMs = aiRequestTimeoutMs()
+  const timeoutMs = args.timeoutMs ?? aiRequestTimeoutMs()
   const baseUrl = resolveChatBaseUrl(config)
 
   const providerArgs = {
@@ -63,7 +65,7 @@ export async function generateReply(args: GenerateArgs): Promise<GenerateResult>
  */
 export function parseGeneration(raw: string): GenerateResult {
   // Strip reasoning tags from models like DeepSeek R1, Qwen, etc.
-  let cleaned = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
+  const cleaned = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
 
   const handoff = cleaned.includes(HANDOFF_SENTINEL)
   let text = cleaned.split(HANDOFF_SENTINEL).join('').trim()

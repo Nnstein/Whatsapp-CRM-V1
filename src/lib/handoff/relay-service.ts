@@ -27,7 +27,12 @@ import {
   RELAY_TEMPLATE_NAME,
 } from './relay-types'
 import { normalizeHandoffSettings, resolveHandoffAssignee } from './settings'
-import { buildCompactTemplateSummary, buildRelaySummary } from './summary'
+import {
+  buildCompactTemplateSummary,
+  buildRelaySummary,
+  generatePersonalizedRelaySummary,
+  type RelaySummaryInput,
+} from './summary'
 
 const MAX_PROMOTION_FAILURE_HOPS = 20
 
@@ -60,6 +65,7 @@ export interface RelayMetaDeps {
   sendMedia?: typeof sendMediaMessage
   sendTemplate?: typeof sendTemplateMessage
   decryptToken?: (token: string) => string
+  summarize?: (input: RelaySummaryInput) => Promise<string | null>
 }
 
 export interface StartRelayHandoffInput {
@@ -715,7 +721,7 @@ export async function startRelayHandoff(
         .select('sender_type, content_text, content_type')
         .eq('conversation_id', conversationId)
         .order('created_at', { ascending: false })
-        .limit(5),
+        .limit(12),
     ])
 
   const agentPhoneRaw = (profile?.notification_phone as string | null) ?? ''
@@ -775,7 +781,7 @@ export async function startRelayHandoff(
     }))
 
   const selectedProduct = String(vars.selected_offer ?? '') || null
-  const summaryText = buildRelaySummary({
+  const summaryInput: RelaySummaryInput = {
     customerName: contact.name as string | null,
     customerPhone: contact.phone as string | null,
     language,
@@ -788,12 +794,35 @@ export async function startRelayHandoff(
     tags,
     note: input.note,
     recentMessages,
+  }
+  let aiSummary: string | null = null
+  try {
+    aiSummary = input.deps?.summarize
+      ? await input.deps.summarize(summaryInput)
+      : await generatePersonalizedRelaySummary({
+          db,
+          accountId,
+          input: summaryInput,
+        })
+  } catch (err) {
+    console.warn('[relay-service] summarize failed, falling back:', err)
+    aiSummary = null
+  }
+  const summaryText = buildRelaySummary({
+    ...summaryInput,
+    aiSummary,
   })
+  const latestCustomerText =
+    recentMessages
+      .slice()
+      .reverse()
+      .find((m) => m.senderType === 'customer')?.text ?? null
   const compactSummary = buildCompactTemplateSummary({
     customerName: contact.name as string | null,
     customerPhone: contact.phone as string | null,
     supportCategory: topic,
     selectedProduct,
+    summarySnippet: aiSummary ?? latestCustomerText,
   })
 
   const { data: windowRow } = await db

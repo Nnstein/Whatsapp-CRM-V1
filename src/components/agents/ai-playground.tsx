@@ -2,7 +2,17 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { Bot, RotateCcw, Send, Loader2, UserCircle2, ArrowRight } from 'lucide-react';
+import {
+  Bot,
+  RotateCcw,
+  Send,
+  Loader2,
+  UserCircle2,
+  ArrowRight,
+  Store,
+  Package,
+  BookOpen,
+} from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
 
@@ -13,11 +23,43 @@ interface Turn {
   handoff?: boolean;
 }
 
+interface PlaygroundContextSummary {
+  accountName: string | null;
+  defaultCurrency: string | null;
+  stores: Array<{
+    id: string;
+    connectorType: string;
+    label: string;
+    storeUrl: string | null;
+  }>;
+  activeProductCount: number;
+  categories: string[];
+  knowledgeDocCount: number;
+}
+
 export function AiPlayground({ onGoToSetup }: { onGoToSetup?: () => void }) {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
+  const [contextInfo, setContextInfo] = useState<PlaygroundContextSummary | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/ai/playground');
+        if (!res.ok) return;
+        const data = (await res.json()) as PlaygroundContextSummary;
+        if (!cancelled) setContextInfo(data);
+      } catch {
+        // Non-fatal status bar fetch.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
@@ -101,6 +143,34 @@ export function AiPlayground({ onGoToSetup }: { onGoToSetup?: () => void }) {
         </Button>
       </div>
 
+      {/* Connected context bar */}
+      {contextInfo && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-border bg-muted/40 px-4 py-2 text-xs text-muted-foreground">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-0.5 text-foreground">
+            <Store className="h-3 w-3 text-primary" />
+            {contextInfo.stores.length > 0
+              ? contextInfo.stores
+                  .map(
+                    (s) =>
+                      `${s.label} (${s.connectorType.charAt(0).toUpperCase()}${s.connectorType.slice(1)})`,
+                  )
+                  .join(', ')
+              : 'No store connected'}
+          </span>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-0.5 text-foreground">
+            <Package className="h-3 w-3 text-primary" />
+            {contextInfo.activeProductCount} active product
+            {contextInfo.activeProductCount === 1 ? '' : 's'}
+            {contextInfo.defaultCurrency ? ` · ${contextInfo.defaultCurrency}` : ''}
+          </span>
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-0.5 text-foreground">
+            <BookOpen className="h-3 w-3 text-primary" />
+            {contextInfo.knowledgeDocCount} knowledge doc
+            {contextInfo.knowledgeDocCount === 1 ? '' : 's'}
+          </span>
+        </div>
+      )}
+
       {/* Transcript */}
       <div ref={scrollRef} className="flex-1 space-y-4 overflow-y-auto p-4">
         {turns.length === 0 && (
@@ -108,8 +178,9 @@ export function AiPlayground({ onGoToSetup }: { onGoToSetup?: () => void }) {
             <Bot className="mb-2 h-8 w-8 text-muted-foreground/60" />
             <p>Send a message to see how your agent would reply.</p>
             <p className="mt-1 text-xs">
-              It uses your knowledge base and behaves exactly like the
-              auto-reply bot — including handoff.
+              It uses your connected store, active product catalog, knowledge
+              base, and setup instructions — behaving just like your live
+              auto-reply agent.
             </p>
             {onGoToSetup && (
               <Button

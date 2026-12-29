@@ -38,6 +38,13 @@ import { CartPanel } from "./cart-panel";
 import { ImportChatModal } from "@/components/chat-import/import-chat-modal";
 import { buildOffCrmWhatsAppUrl } from "@/lib/broadcasts/composer";
 
+function safeFormatDate(value: string | null | undefined, pattern: string): string {
+  if (!value) return "";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return "";
+  return format(d, pattern);
+}
+
 interface HandoffContextInfo {
   summary: string;
   problemLine?: string | null;
@@ -404,7 +411,7 @@ export function ContactSidebar({
                   </p>
                 )}
                 <p className="text-[10px] text-muted-foreground">
-                  {format(new Date(handoffInfo.createdAt), "MMM d, yyyy HH:mm")}
+                  {safeFormatDate(handoffInfo.createdAt, "MMM d, yyyy HH:mm")}
                 </p>
               </div>
             </>
@@ -496,7 +503,7 @@ export function ContactSidebar({
                     <div className="mt-1 flex items-center justify-between text-xs text-muted-foreground">
                       <span>
                         {deal.currency ?? "$"}
-                        {deal.value.toLocaleString()}
+                        {Number(deal.value ?? 0).toLocaleString()}
                       </span>
                       {deal.stage && (
                         <span
@@ -551,7 +558,7 @@ export function ContactSidebar({
                       {note.note_text}
                     </p>
                     <p className="mt-1 text-[10px] text-muted-foreground">
-                      {format(new Date(note.created_at), "MMM d, yyyy HH:mm")}
+                      {safeFormatDate(note.created_at, "MMM d, yyyy HH:mm")}
                     </p>
                   </div>
                 ))}

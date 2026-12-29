@@ -115,6 +115,7 @@ function makeDeps() {
     sendMedia: vi.fn(async () => ({ messageId: 'wamid.media-1' })),
     sendTemplate: vi.fn(async () => ({ messageId: 'wamid.tpl-1' })),
     decryptToken: (t: string) => `dec:${t}`,
+    summarize: vi.fn(async () => 'Noura is asking for help choosing a product and wants confirmation on ingredients.'),
   } satisfies RelayMetaDeps
 }
 
@@ -179,6 +180,7 @@ describe('startRelayHandoff', () => {
         text: expect.stringContaining(RELAY_MESSAGES.FREEFORM_FOOTER),
       }),
     )
+    expect(deps.summarize).toHaveBeenCalledTimes(1)
     expect(deps.sendTemplate).not.toHaveBeenCalled()
   })
 

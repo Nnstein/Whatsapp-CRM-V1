@@ -149,6 +149,28 @@ describe('zidAdapter — fetchProducts', () => {
     });
   });
 
+  it('uses options.defaultCurrency when Zid omits currency and extracts object-shaped currency codes', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          results: [
+            { id: 'p-1', name: { en: 'BB Cream' }, price: 8 },
+            { id: 'p-2', name: { en: 'Primer' }, price: 9, currency: { code: 'kwd' } },
+          ],
+          next: null,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+
+    const products = await zidAdapter.fetchProducts!(credentials, {
+      defaultCurrency: 'KWD',
+    });
+
+    expect(products[0].currency).toBe('KWD');
+    expect(products[1].currency).toBe('KWD');
+  });
+
   it('respects preferredLanguage=ar, strips HTML descriptions, and extracts rich metadata', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(

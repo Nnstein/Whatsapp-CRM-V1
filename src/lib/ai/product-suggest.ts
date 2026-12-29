@@ -10,6 +10,7 @@ export interface ProductRef {
   id: string;
   name: string;
   price: number;
+  sale_price?: number | null;
   currency?: string;
   description?: string | null;
   variants?: any;
