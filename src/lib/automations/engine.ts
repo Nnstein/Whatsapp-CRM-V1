@@ -51,6 +51,10 @@ export interface DispatchInput {
   context?: AutomationContext
   /** Audit-only override for targeted executions such as broadcast replies. */
   triggerEvent?: string
+  /** Called only when a step successfully sends a customer-facing message
+   *  or starts a flow, so background automations (tagging, deals, fields)
+   *  never suppress AI auto-reply. */
+  onReplySent?: () => void
 }
 
 /**
@@ -247,6 +251,7 @@ async function executeAutomation(automation: Automation, input: DispatchInput) {
     startPosition: 0,
     logId: log.id,
     triggerEvent: input.triggerEvent ?? input.triggerType,
+    onReplySent: input.onReplySent,
   })
 
   // Atomic counter update via the SQL function from migration 007.
@@ -270,6 +275,7 @@ interface ExecuteArgs {
   startPosition: number
   logId: string | null
   triggerEvent: string
+  onReplySent?: () => void
 }
 
 async function executeStepsFrom(args: ExecuteArgs): Promise<void> {
@@ -358,6 +364,13 @@ async function executeStepsFrom(args: ExecuteArgs): Promise<void> {
       }
 
       const detail = await runStep(step, args)
+      if (
+        step.step_type === 'send_message' ||
+        step.step_type === 'send_template' ||
+        step.step_type === 'start_flow'
+      ) {
+        args.onReplySent?.()
+      }
       results.push({
         step_id: step.id,
         step_type: step.step_type,

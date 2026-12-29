@@ -170,18 +170,49 @@ describe("runAutomationsForTrigger — tenant isolation", () => {
     h.state.automations = [automationWithUpdateStep()];
     h.state.steps = [updateStep()];
 
+    const onReplySent = vi.fn();
     const matched = await runAutomationsForTrigger({
       accountId: ACCOUNT,
       triggerType: "new_message_received",
       contactId: "c1",
       context: {},
+      onReplySent,
     });
 
     expect(matched).toBe(1);
+    expect(onReplySent).not.toHaveBeenCalled();
     expect(h.state.updateCalls).toHaveLength(1);
     const filters = h.state.updateCalls[0].filters;
     expect(filters).toContainEqual(["eq", "id", "c1"]);
     expect(filters).toContainEqual(["eq", "account_id", ACCOUNT]);
+  });
+
+  it("calls onReplySent only when a customer-facing step (e.g. send_message) succeeds", async () => {
+    h.state.owned = { id: "c1" };
+    h.state.automations = [automationWithUpdateStep()];
+    h.state.steps = [
+      {
+        id: "step-msg-1",
+        automation_id: "auto-1",
+        parent_step_id: null,
+        branch: null,
+        position: 0,
+        step_type: "send_message",
+        step_config: { text: "Welcome!" },
+      },
+    ];
+
+    const onReplySent = vi.fn();
+    const matched = await runAutomationsForTrigger({
+      accountId: ACCOUNT,
+      triggerType: "first_inbound_message",
+      contactId: "c1",
+      context: { conversation_id: "conv-1" },
+      onReplySent,
+    });
+
+    expect(matched).toBe(1);
+    expect(onReplySent).toHaveBeenCalledTimes(1);
   });
 });
 

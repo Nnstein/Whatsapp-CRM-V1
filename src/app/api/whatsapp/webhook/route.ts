@@ -1039,41 +1039,60 @@ async function processMessage(
   }
 
   if (primaryRoute === 'general_fallback' && isFirstInboundMessage) {
-    let matched = await runAutomationsForTrigger({
-      accountId,
-      triggerType: 'first_inbound_message',
-      contactId: contactRecord.id,
-      context: { message_text: inboundText, conversation_id: conversation.id },
-    })
-    if (contactOutcome.wasCreated) {
-      matched += await runAutomationsForTrigger({
+    let firstInboundReplied = false
+    const onReplySent = () => {
+      firstInboundReplied = true
+    }
+    const tasks = [
+      runAutomationsForTrigger({
         accountId,
-        triggerType: 'new_contact_created',
+        triggerType: 'first_inbound_message',
         contactId: contactRecord.id,
         context: { message_text: inboundText, conversation_id: conversation.id },
-      })
+        onReplySent,
+      }),
+    ]
+    if (contactOutcome.wasCreated) {
+      tasks.push(
+        runAutomationsForTrigger({
+          accountId,
+          triggerType: 'new_contact_created',
+          contactId: contactRecord.id,
+          context: { message_text: inboundText, conversation_id: conversation.id },
+          onReplySent,
+        }),
+      )
     }
-    if (matched > 0) primaryRoute = 'first_inbound_message'
+    await Promise.all(tasks)
+    if (firstInboundReplied) primaryRoute = 'first_inbound_message'
   }
 
   // Batch E: check message-level and keyword automations in parallel.
+  // Only claim the route when an automation actually sent a message or started
+  // a flow — background CRM automations (tags, deals, fields) let AI reply.
   if (primaryRoute === 'general_fallback') {
     const context = { message_text: inboundText, conversation_id: conversation.id }
-    const [messageMatches, keywordMatches] = await Promise.all([
+    let automationReplied = false
+    const onReplySent = () => {
+      automationReplied = true
+    }
+    await Promise.all([
       runAutomationsForTrigger({
         accountId,
         triggerType: 'new_message_received',
         contactId: contactRecord.id,
         context,
+        onReplySent,
       }),
       runAutomationsForTrigger({
         accountId,
         triggerType: 'keyword_match',
         contactId: contactRecord.id,
         context,
+        onReplySent,
       }),
     ])
-    if (messageMatches + keywordMatches > 0) primaryRoute = 'keyword_automation'
+    if (automationReplied) primaryRoute = 'keyword_automation'
   }
 
   const tRoute = Date.now()

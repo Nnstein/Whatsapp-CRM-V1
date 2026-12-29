@@ -619,6 +619,7 @@ async function advanceFromNodeKey(
           whatsapp_message_id,
         });
       } catch (err) {
+        console.error(`[flows] send_message failed on run ${run.id} (${node.node_key}):`, err);
         await logEvent(db, run.id, "error", node.node_key, {
           reason: "send_text_failed",
           detail: err instanceof Error ? err.message : String(err),
@@ -650,6 +651,7 @@ async function advanceFromNodeKey(
           whatsapp_message_id,
         });
       } catch (err) {
+        console.error(`[flows] send_media failed on run ${run.id} (${node.node_key}):`, err);
         await logEvent(db, run.id, "error", node.node_key, {
           reason: "send_media_failed",
           detail: err instanceof Error ? err.message : String(err),
@@ -688,6 +690,7 @@ async function advanceFromNodeKey(
           })
           .eq("id", run.id);
       } catch (err) {
+        console.error(`[flows] collect_input failed on run ${run.id} (${node.node_key}):`, err);
         await logEvent(db, run.id, "error", node.node_key, {
           reason: "collect_input_prompt_failed",
           detail: err instanceof Error ? err.message : String(err),
