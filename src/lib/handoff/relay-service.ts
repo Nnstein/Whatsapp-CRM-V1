@@ -187,6 +187,27 @@ async function fallbackToCrm(
     .eq('id', conversationId)
     .eq('account_id', accountId)
 
+  // The conversations UPDATE above triggers `on_conversation_handoff`, which
+  // inserts a generic "Handoff to human agent" notification when no relay
+  // session is open. Remove that generic duplicate before inserting the more
+  // specific reason notification below (best-effort; also guarded in DB by
+  // migration 057_dedupe_handoff_notifications.sql).
+  try {
+    const cutoffIso = new Date(Date.now() - 15_000).toISOString()
+    const delQuery = db.from('notifications')
+    if (typeof delQuery?.delete === 'function') {
+      await delQuery
+        .delete()
+        .eq('account_id', accountId)
+        .eq('conversation_id', conversationId)
+        .eq('type', 'conversation_handoff')
+        .ilike('body', '%(Handoff to human agent)%')
+        .gte('created_at', cutoffIso)
+    }
+  } catch {
+    // Non-fatal dedupe cleanup
+  }
+
   try {
     await db.rpc('create_handoff_notification', {
       p_account_id: accountId,

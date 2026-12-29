@@ -35,17 +35,18 @@ export type CartIntent =
   | null;              // no cart intent detected
 
 const BROWSE_PATTERNS = [
-  // English
+  // English — explicit catalog browse requests only (do NOT match consultative
+  // questions like "I need organic products for my eyes").
   /\bshow\s+me\b/i,
+  /\b(show|view|see|browse|list)\s+(all\s+|the\s+|your\s+)?(products?|items?|catalog(?:ue)?|menu)\b/i,
   /\bwhat\s+do\s+you\s+(have|sell|offer)\b/i,
-  /\byour\s+(products?|items?|catalog|menu|catalogue)\b/i,
-  /\bproducts?\b/i,
+  /\byour\s+(products?|items?|catalog(?:ue)?|menu)\b/i,
   /\bwhat('?s|\s+is)\s+available\b/i,
-  /\blist\s+(your\s+)?products?\b/i,
-  // Arabic
-  /أرني|أعرض|عندك|عندكم|ش(عندكم|عندك)|شو عندك|ايش عندك|اعرض/u,
-  /المنتجات|منتجاتك|منتجات|بضاعة|الكتالوج|قائمة/u,
-  /وش عندكم|شوفني/u,
+  /^\s*(?:all\s+|the\s+|your\s+)?(?:products?|catalog(?:ue)?|menu|items?)\s*[?!.]*\s*$/i,
+  // Arabic — explicit catalog browse requests only
+  /أرني|أعرض|اعرض|شو\s+عندك|ايش\s+عندك|وش\s+عندكم|شوفني|عندك|عندكم/u,
+  /منتجاتك|قائمة\s+المنتجات|الكتالوج/u,
+  /^\s*(?:ال)?(?:منتجات|بضاعة|قائمة)\s*[؟?!.]*\s*$/u,
   // Hindi
   /\bدکھاو\b|\bکیا\s+ہے\b/u,
   /\bkya\s+(hai|he|aap\s+k?ar)\b/i,

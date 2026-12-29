@@ -1,5 +1,17 @@
 import { NextResponse } from 'next/server';
+import { createClient as createAdminClient } from '@supabase/supabase-js';
 import { getCurrentAccount, toErrorResponse } from '@/lib/auth/account';
+import { endRelaySession } from '@/lib/handoff/relay-service';
+
+function supabaseAdmin() {
+  if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.SUPABASE_SERVICE_ROLE_KEY) {
+    return null;
+  }
+  return createAdminClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL,
+    process.env.SUPABASE_SERVICE_ROLE_KEY,
+  );
+}
 
 function bad(msg: string) {
   return NextResponse.json({ error: msg }, { status: 400 });
@@ -13,12 +25,11 @@ function bad(msg: string) {
  *
  *  - → 'human': the bot stands down (sticky until flipped back), and the
  *    thread is marked pending so the team picks it up.
- *  - → 'ai': the bot resumes — clears any agent assignment, re-enables
- *    auto-reply, and resets the per-conversation reply budget so the
- *    customer gets a fresh set of AI replies.
- *
- * Any account member may toggle (mirrors the client-side assignment
- * dropdown, which runs under RLS with the same membership rules).
+ *  - → 'ai' (End Handoff / Return to AI): closes any open WhatsApp agent
+ *    relay session (preserving conversation history), clears any agent
+ *    assignment, marks pending handoff notifications read, resets status
+ *    to 'open', re-enables auto-reply, and resets the reply budget so
+ *    the next customer message reaches the AI immediately.
  */
 export async function PATCH(
   request: Request,
@@ -51,6 +62,44 @@ export async function PATCH(
       return NextResponse.json({ error: 'Conversation not found' }, { status: 404 });
     }
 
+    let endedSessionId: string | null = null;
+    if (mode === 'ai') {
+      // Close any open WhatsApp agent relay session first so future customer
+      // messages are never intercepted by the relay before reaching the AI.
+      const admin = supabaseAdmin();
+      if (admin) {
+        try {
+          const { data: sessionRow } = await admin
+            .from('agent_relay_sessions')
+            .select('id')
+            .eq('account_id', accountId)
+            .eq('conversation_id', id)
+            .in('status', ['queued', 'awaiting_start', 'active'])
+            .maybeSingle();
+
+          if (sessionRow?.id) {
+            endedSessionId = sessionRow.id as string;
+            await endRelaySession({
+              db: admin,
+              sessionId: endedSessionId,
+              reason: 'admin',
+            });
+          }
+
+          // Mark unread handoff notifications for this conversation as read.
+          await admin
+            .from('notifications')
+            .update({ read_at: new Date().toISOString() })
+            .eq('account_id', accountId)
+            .eq('conversation_id', id)
+            .eq('type', 'conversation_handoff')
+            .is('read_at', null);
+        } catch (relayErr) {
+          console.error('[handling-mode PATCH] relay cleanup error:', relayErr);
+        }
+      }
+    }
+
     const update =
       mode === 'ai'
         ? {
@@ -58,11 +107,14 @@ export async function PATCH(
             ai_autoreply_disabled: false,
             ai_reply_count: 0,
             assigned_agent_id: null,
+            status: 'open',
+            updated_at: new Date().toISOString(),
           }
         : {
             handling_mode: 'human',
             ai_autoreply_disabled: true,
             status: 'pending',
+            updated_at: new Date().toISOString(),
           };
 
     const { data: updated, error } = await supabase
@@ -77,7 +129,11 @@ export async function PATCH(
       return NextResponse.json({ error: 'Failed to update handling mode' }, { status: 500 });
     }
 
-    return NextResponse.json({ ok: true, conversation: updated });
+    return NextResponse.json({
+      ok: true,
+      conversation: updated,
+      ended_session_id: endedSessionId,
+    });
   } catch (err) {
     return toErrorResponse(err);
   }

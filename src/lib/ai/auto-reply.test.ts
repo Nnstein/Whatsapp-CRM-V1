@@ -296,6 +296,19 @@ describe('dispatchInboundToAiReply — handoff', () => {
     expect(h.state.rpcCalls).toHaveLength(0)
   })
 
+  it('sends a polite customer confirmation when AI handoff falls back to CRM-only mode', async () => {
+    h.generateReply.mockResolvedValue({ text: '', handoff: true })
+    h.startRelayHandoff.mockResolvedValueOnce({ outcome: 'fallback', sessionId: 's1' })
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.startRelayHandoff).toHaveBeenCalledTimes(1)
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'conv-1',
+        text: expect.stringContaining('team member'),
+      }),
+    )
+  })
+
   it('retries once on empty_response and succeeds when retry returns text', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     h.generateReply

@@ -684,13 +684,27 @@ export default function InboxPage() {
   );
 
   const handleHandlingModeChange = useCallback(
-    (conversationId: string, mode: "ai" | "human") => {
-      // Switching back to 'ai' also clears any assignment (the API does the
-      // same) so the bot actually resumes instead of staying stood down.
+    (conversationId: string, mode: "ai" | "human", endedSessionId?: string | null) => {
+      // Switching back to 'ai' ends handoff: clears assignment, resets status
+      // to 'open', and drops any closed relay session from local state.
       const patch =
         mode === "ai"
-          ? { handling_mode: "ai" as const, assigned_agent_id: undefined }
+          ? {
+              handling_mode: "ai" as const,
+              ai_autoreply_disabled: false,
+              assigned_agent_id: undefined,
+              status: "open" as ConversationStatus,
+            }
           : { handling_mode: "human" as const };
+      if (mode === "ai") {
+        setRelaySessions((prev) =>
+          prev.filter(
+            (s) =>
+              s.conversation_id !== conversationId &&
+              (!endedSessionId || s.id !== endedSessionId),
+          ),
+        );
+      }
       setConversations((prev) =>
         prev.map((c) => (c.id === conversationId ? { ...c, ...patch } : c))
       );

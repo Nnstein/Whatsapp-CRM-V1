@@ -85,7 +85,11 @@ interface MessageThreadProps {
    * Fired when the AI/Human toggle flips who handles the conversation.
    * The parent mirrors the new mode into its conversation state.
    */
-  onHandlingModeChange?: (conversationId: string, mode: "ai" | "human") => void;
+  onHandlingModeChange?: (
+    conversationId: string,
+    mode: "ai" | "human",
+    endedSessionId?: string | null,
+  ) => void;
   /**
    * On mobile, the thread is shown full-screen with the conversation list
    * hidden. This callback lets the page deselect the active conversation
@@ -977,10 +981,14 @@ export function MessageThread({
   const effectiveHandler = conversation
     ? getEffectiveHandler(conversation)
     : "ai";
+  const hasOpenRelayForToggle = Boolean(
+    activeRelaySession && activeRelaySession.status !== "ended",
+  );
+  const isHumanOrRelay = effectiveHandler === "human" || hasOpenRelayForToggle;
 
   const handleToggleHandlingMode = useCallback(async () => {
     if (!conversation || togglingMode) return;
-    const nextMode = effectiveHandler === "ai" ? "human" : "ai";
+    const nextMode = isHumanOrRelay ? "ai" : "human";
     setTogglingMode(true);
     try {
       const res = await fetch(
@@ -995,12 +1003,16 @@ export function MessageThread({
       if (!res.ok) {
         throw new Error(data?.error || `HTTP ${res.status}`);
       }
+      const endedSessionId =
+        typeof data?.ended_session_id === "string" ? data.ended_session_id : null;
       toast.success(
         nextMode === "human"
           ? "AI paused — a human now owns this conversation"
-          : "AI resumed — the bot will reply to new messages"
+          : endedSessionId
+            ? "Handoff ended & relay closed — AI will reply to new messages"
+            : "Handoff ended — AI will reply to new messages"
       );
-      onHandlingModeChange?.(conversation.id, nextMode);
+      onHandlingModeChange?.(conversation.id, nextMode, endedSessionId);
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : "Failed to switch handler"
@@ -1008,7 +1020,7 @@ export function MessageThread({
     } finally {
       setTogglingMode(false);
     }
-  }, [conversation, effectiveHandler, togglingMode, onHandlingModeChange]);
+  }, [conversation, isHumanOrRelay, togglingMode, onHandlingModeChange]);
 
   // Empty state — same WhatsApp-style doodle background as the active
   // thread below, so swapping between empty/selected doesn't change the
@@ -1208,31 +1220,29 @@ export function MessageThread({
             </button>
           )}
 
-          {/* AI/Human handler indicator + toggle — hidden while a WhatsApp relay owns the thread. */}
-          {!hasOpenRelay && onHandlingModeChange && (
+          {/* AI/Human handler indicator + explicit "Return to AI" (End Handoff) action.
+              Always visible during human mode OR an open WhatsApp relay so agents can
+              cleanly close the relay and hand the thread back to AI in one click. */}
+          {onHandlingModeChange && (
             <button
               type="button"
               onClick={handleToggleHandlingMode}
               disabled={togglingMode}
               title={
-                effectiveHandler === "ai"
-                  ? "AI is replying — click to take over (human)"
-                  : "A human owns this thread — click to hand back to AI"
+                isHumanOrRelay
+                  ? "End handoff and return this conversation to AI"
+                  : "AI is replying — click to take over (human)"
               }
               className={cn(
                 "inline-flex h-7 items-center justify-center gap-1 rounded-md border px-2 text-xs font-medium transition-colors disabled:opacity-60",
-                effectiveHandler === "ai"
-                  ? "border-primary/30 bg-primary/10 text-primary hover:bg-primary/20"
-                  : "border-amber-500/30 bg-amber-500/10 text-amber-600 hover:bg-amber-500/20 dark:text-amber-400"
+                isHumanOrRelay
+                  ? "border-amber-500/40 bg-amber-500/10 text-amber-600 hover:bg-primary/10 hover:border-primary/40 hover:text-primary dark:text-amber-400"
+                  : "border-primary/30 bg-primary/10 text-primary hover:bg-primary/20"
               )}
             >
-              {effectiveHandler === "ai" ? (
-                <Bot className="h-3.5 w-3.5" />
-              ) : (
-                <UserRound className="h-3.5 w-3.5" />
-              )}
+              <Bot className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">
-                {effectiveHandler === "ai" ? "AI" : "Human"}
+                {isHumanOrRelay ? "Return to AI" : "AI"}
               </span>
             </button>
           )}

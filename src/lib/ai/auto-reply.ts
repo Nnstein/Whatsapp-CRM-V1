@@ -87,17 +87,30 @@ async function handoffOnReplyLimit(
   db: ReturnType<typeof supabaseAdmin>,
   accountId: string,
   conversationId: string,
+  contactId: string,
+  configOwnerUserId: string,
   maxReplies: number,
   triggeringText: string,
 ): Promise<void> {
   try {
-    await startRelayHandoff({
+    const relayResult = await startRelayHandoff({
       db,
       accountId,
       conversationId,
       triggeringText,
       note: `AI auto-reply limit reached (${maxReplies} replies)`,
     })
+    if (relayResult?.outcome === 'fallback') {
+      await engineSendText({
+        accountId,
+        userId: configOwnerUserId,
+        conversationId,
+        contactId,
+        text: buildFallbackHandoffMessage(triggeringText),
+      }).catch((sendErr) => {
+        console.error('[ai auto-reply] reply-limit fallback notice send failed:', sendErr)
+      })
+    }
   } catch (err) {
     console.error('[ai auto-reply] reply-limit startRelayHandoff failed:', err)
   }
@@ -184,6 +197,8 @@ export async function dispatchInboundToAiReply(
         db,
         accountId,
         conversationId,
+        contactId,
+        configOwnerUserId,
         config.autoReplyMaxPerConversation,
         ctxMessages.length > 0 ? latestUserMessage(ctxMessages) : '',
       )
@@ -317,13 +332,25 @@ export async function dispatchInboundToAiReply(
       // WhatsApp agent relay (which falls back to CRM-only human ownership +
       // admin notification when relay is off / no agent resolves).
       try {
-        await startRelayHandoff({
+        const triggeringText = latestUserMessage(messages)
+        const relayResult = await startRelayHandoff({
           db,
           accountId,
           conversationId,
-          triggeringText: latestUserMessage(messages),
+          triggeringText,
           note: 'AI assistant requested human hand-off',
         })
+        if (relayResult?.outcome === 'fallback') {
+          await engineSendText({
+            accountId,
+            userId: configOwnerUserId,
+            conversationId,
+            contactId,
+            text: buildFallbackHandoffMessage(triggeringText),
+          }).catch((sendErr) => {
+            console.error('[ai auto-reply] handoff fallback notice send failed:', sendErr)
+          })
+        }
       } catch (err) {
         console.error('[ai auto-reply] startRelayHandoff failed:', err)
       }
@@ -357,6 +384,8 @@ export async function dispatchInboundToAiReply(
         db,
         accountId,
         conversationId,
+        contactId,
+        configOwnerUserId,
         config.autoReplyMaxPerConversation,
         latestUserMessage(messages),
       )

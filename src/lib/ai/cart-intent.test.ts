@@ -96,11 +96,17 @@ describe('classifyCartIntent — clear_cart', () => {
 });
 
 describe('classifyCartIntent — no match', () => {
-  it('returns null for unrelated messages', () => {
+  it('returns null for unrelated or consultative product messages so the AI handles them', () => {
     expect(classifyCartIntent('Hello!')).toBeNull();
     expect(classifyCartIntent('What are your opening hours?')).toBeNull();
     expect(classifyCartIntent('thank you')).toBeNull();
     expect(classifyCartIntent('')).toBeNull();
+    expect(
+      classifyCartIntent('i have sensitie eyes and i need organic products for my eye'),
+    ).toBeNull();
+    expect(classifyCartIntent('i need eyes specific products')).toBeNull();
+    expect(classifyCartIntent('what products are good for dry skin?')).toBeNull();
+    expect(classifyCartIntent('أحتاج منتجات للبشرة الجافة')).toBeNull();
   });
 });
 
