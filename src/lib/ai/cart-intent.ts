@@ -369,14 +369,41 @@ async function send(db: SupabaseClient, args: CartIntentArgs, text: string) {
   });
 }
 
+/**
+ * Returns the active selling price (sale_price when strictly positive and lower
+ * than list price; otherwise list price).
+ */
+export function resolveEffectivePrice(
+  price: number,
+  salePrice?: number | null,
+): number {
+  const list = Number(price);
+  const sale = salePrice !== null && salePrice !== undefined ? Number(salePrice) : NaN;
+  if (Number.isFinite(sale) && sale > 0 && Number.isFinite(list) && sale < list) {
+    return sale;
+  }
+  return list;
+}
+
 async function handleBrowseCatalog(db: SupabaseClient, args: CartIntentArgs) {
-  const { data: products } = await db
+  let { data: products, error: prodErr } = await db
     .from('catalog_products')
-    .select('id, name, description, price, currency, variants')
+    .select('id, name, description, price, sale_price, currency, variants')
     .eq('account_id', args.accountId)
     .eq('is_active', true)
     .order('sort_order', { ascending: true })
     .limit(10);
+  if (prodErr && /sale_price/i.test(prodErr.message ?? '')) {
+    const fallback = await db
+      .from('catalog_products')
+      .select('id, name, description, price, currency, variants')
+      .eq('account_id', args.accountId)
+      .eq('is_active', true)
+      .order('sort_order', { ascending: true })
+      .limit(10);
+    products = fallback.data as typeof products;
+    prodErr = fallback.error;
+  }
 
   if (!products || products.length === 0) {
     await send(db, args,
@@ -447,7 +474,15 @@ async function handleBrowseCatalog(db: SupabaseClient, args: CartIntentArgs) {
   const currency = (accountRow as any)?.default_currency ?? (products[0] as any).currency ?? 'SAR';
 
   const lines = products.map((p: any, i: number) => {
-    const price = `${currency} ${Number(p.price).toFixed(2)}`;
+    const listPrice = Number(p.price);
+    const effective = resolveEffectivePrice(
+      listPrice,
+      p.sale_price !== null && p.sale_price !== undefined ? Number(p.sale_price) : null,
+    );
+    const price =
+      effective < listPrice
+        ? `${currency} ${effective.toFixed(2)} (was ${currency} ${listPrice.toFixed(2)})`
+        : `${currency} ${listPrice.toFixed(2)}`;
     const variants = Array.isArray(p.variants) && p.variants.length > 0
       ? ` — variants: ${(p.variants as Array<{label?: string}>).map(v => v.label ?? '').filter(Boolean).join(', ')}`
       : '';
@@ -473,18 +508,32 @@ async function handleBrowseCatalog(db: SupabaseClient, args: CartIntentArgs) {
  */
 async function handleAddToCart(db: SupabaseClient, args: CartIntentArgs): Promise<boolean> {
   // Load all active products for this account (up to 50)
-  const { data: rawProducts } = await db
+  let { data: rawProducts, error: rawErr } = await db
     .from('catalog_products')
-    .select('id, name, description, price, variants')
+    .select('id, name, description, price, sale_price, variants')
     .eq('account_id', args.accountId)
     .eq('is_active', true)
     .order('sort_order', { ascending: true })
     .limit(50);
+  if (rawErr && /sale_price/i.test(rawErr.message ?? '')) {
+    const fallback = await db
+      .from('catalog_products')
+      .select('id, name, description, price, variants')
+      .eq('account_id', args.accountId)
+      .eq('is_active', true)
+      .order('sort_order', { ascending: true })
+      .limit(50);
+    rawProducts = fallback.data as typeof rawProducts;
+    rawErr = fallback.error;
+  }
 
   const products: CatalogProductRef[] = (rawProducts ?? []).map((p: any) => ({
     id: p.id,
     name: p.name,
-    price: Number(p.price),
+    price: resolveEffectivePrice(
+      Number(p.price),
+      p.sale_price !== null && p.sale_price !== undefined ? Number(p.sale_price) : null,
+    ),
     variants: Array.isArray(p.variants) ? p.variants : [],
     description: p.description ?? null,
   }));
@@ -651,14 +700,22 @@ async function handleViewCart(db: SupabaseClient, args: CartIntentArgs) {
     return;
   }
 
+  const { data: accountRow } = await db
+    .from('accounts')
+    .select('default_currency')
+    .eq('id', args.accountId)
+    .maybeSingle();
+  const currency = (accountRow as { default_currency?: string | null } | null)?.default_currency?.trim() ?? '';
+  const currPrefix = currency ? `${currency} ` : '';
+
   const lines = items.map(item => {
     const variant = item.variant_label ? ` (${item.variant_label})` : '';
     const subtotal = (item.product_price * item.quantity).toFixed(2);
-    return `• ${item.product_name}${variant} × ${item.quantity} — ${subtotal}`;
+    return `• ${item.product_name}${variant} × ${item.quantity} — ${currPrefix}${subtotal}`;
   }).join('\n');
 
   const total = items.reduce((s, item) => s + item.product_price * item.quantity, 0).toFixed(2);
-  await send(db, args, `🛒 *Your cart:*\n\n${lines}\n\n*Total: ${total}*\n\nReply "checkout" when ready to pay! ✅`);
+  await send(db, args, `🛒 *Your cart:*\n\n${lines}\n\n*Total: ${currPrefix}${total}*\n\nReply "checkout" when ready to pay! ✅`);
 }
 
 async function handleCheckout(db: SupabaseClient, args: CartIntentArgs) {

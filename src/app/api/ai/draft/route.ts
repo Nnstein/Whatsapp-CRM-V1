@@ -96,7 +96,9 @@ export async function POST(request: Request) {
       .join('\n')
 
     const [knowledge, storeContext] = await Promise.all([
-      retrieveKnowledge(supabase, accountId, config, latestQuery),
+      retrieveKnowledge(supabase, accountId, config, latestQuery, 5, {
+        conversationText,
+      }),
       loadAiStoreContext(supabase, accountId, {
         latestQuery,
         conversationText,

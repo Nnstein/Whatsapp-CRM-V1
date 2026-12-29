@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   classifyCartIntent,
   resolveProductFromMessage,
+  resolveEffectivePrice,
   parseQuantity,
   extractProductHint,
   extractVariantHint,
@@ -254,5 +255,24 @@ describe('extractVariantHint', () => {
   it('returns empty string for a product with no variants', () => {
     const p: CatalogProductRef = { id: 'p1', name: 'Red Lipstick', price: 50 };
     expect(extractVariantHint('I want the oily red lipstick', p)).toBe('');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────
+// resolveEffectivePrice
+// ─────────────────────────────────────────────────────────────
+
+describe('resolveEffectivePrice', () => {
+  it('uses sale_price when strictly positive and lower than list price', () => {
+    expect(resolveEffectivePrice(7.75, 4.75)).toBe(4.75);
+  });
+
+  it('falls back to list price when sale_price is missing, zero, negative, or >= list price', () => {
+    expect(resolveEffectivePrice(7.75, null)).toBe(7.75);
+    expect(resolveEffectivePrice(7.75, undefined)).toBe(7.75);
+    expect(resolveEffectivePrice(7.75, 0)).toBe(7.75);
+    expect(resolveEffectivePrice(7.75, -2)).toBe(7.75);
+    expect(resolveEffectivePrice(7.75, 7.75)).toBe(7.75);
+    expect(resolveEffectivePrice(7.75, 9)).toBe(7.75);
   });
 });

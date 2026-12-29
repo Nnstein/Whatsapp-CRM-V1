@@ -119,6 +119,60 @@ describe('retrieveKnowledge', () => {
       'match_ai_knowledge_fts',
     ])
   })
+
+  it('retrieves relevant chunks via smart title/keyword fallback when FTS returns []', async () => {
+    const candidateRows = [
+      {
+        id: 'k-policy',
+        content: 'Unopened items can be returned or exchanged within 14 days of delivery.',
+        document: { title: 'سياسات المتجر — Store Policies' },
+      },
+      {
+        id: 'k-lip',
+        content: 'Mineral Lipstick contains Castor Oil, Beeswax, Jojoba Oil, and natural mineral pigments.',
+        document: { title: 'All Products | Bellapierre' },
+      },
+      {
+        id: 'k-pay',
+        content: 'We accept KNET, Visa, Mastercard, and cash on delivery across Kuwait.',
+        document: { title: 'Payment and Delivery | خيارات الدفع والتسليم' },
+      },
+    ]
+
+    const db = {
+      rpc: () => Promise.resolve({ data: [], error: null }),
+      from: () => ({
+        select: (cols: string) => ({
+          eq: () => {
+            if (cols.includes('document:')) {
+              return { limit: () => Promise.resolve({ data: candidateRows, error: null }) }
+            }
+            return Promise.resolve({ count: candidateRows.length, error: null })
+          },
+        }),
+      }),
+    } as unknown as SupabaseClient
+
+    const policyHits = await retrieveKnowledge(
+      db,
+      'acct',
+      { embeddingsApiKey: null },
+      'what can you tell me about your store policies',
+      3,
+    )
+    expect(policyHits[0]).toContain('[سياسات المتجر — Store Policies]')
+    expect(policyHits[0]).toContain('14 days')
+
+    const followUpHits = await retrieveKnowledge(
+      db,
+      'acct',
+      { embeddingsApiKey: null },
+      'what are the ingredients in the classic lipstick',
+      3,
+      { conversationText: 'Customer: i want Mineral Lipstick\nAssistant: Added Mineral Lipstick' },
+    )
+    expect(followUpHits[0]).toContain('Mineral Lipstick contains Castor Oil')
+  })
 })
 
 describe('ingestDocument', () => {

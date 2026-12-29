@@ -200,10 +200,18 @@ export async function dispatchInboundToAiReply(
       .slice(-6)
       .map((m) => m.content)
       .join('\n')
-    const storeContext = await loadAiStoreContext(db, accountId, {
-      latestQuery,
-      conversationText,
-    })
+    const [storeContext, enrichedKnowledge] = await Promise.all([
+      loadAiStoreContext(db, accountId, {
+        latestQuery,
+        conversationText,
+      }),
+      knowledge.length === 0 && messages.length > 1
+        ? retrieveKnowledge(db, accountId, config, latestQuery, 5, {
+            conversationText,
+          })
+        : Promise.resolve(knowledge),
+    ])
+    knowledge = enrichedKnowledge
     const catalogProducts = storeContext.products
 
     const systemPrompt = buildSystemPrompt({
